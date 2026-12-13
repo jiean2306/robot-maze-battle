@@ -498,11 +498,16 @@
       pendingSimTime: 0,
       reqId: 0,
       lastAction: { moveX: null, moveY: null, aimAngle: null, throttle: 0, turn: 0, fire: false, regen: false, say: '' },
-      error: null
+      error: null,
+      // Online bots think on the friend's computer: allow for network round-trips
+      timeoutMs: bot.remote ? 3000 : 650
     };
 
     try {
-      const w = new Worker(getWorkerUrl());
+      // Online 1v1: a remote bot's "worker" is a network proxy (see netplay.js)
+      const w = (bot.remote && root.MazeNet)
+        ? root.MazeNet.createRemoteWorker(bot)
+        : new Worker(getWorkerUrl());
       runner.worker = w;
       if (Array.isArray(activeCodeWorkers)) activeCodeWorkers.push(w);
 
