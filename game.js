@@ -3857,7 +3857,7 @@
       };
 
       if (isCode) {
-        bot.remote = Boolean(cfg.remote);
+        bot.remote = !headlessMode && Boolean(cfg.remote);
         bot.codeRunner = createCodeBotRunner(bot, cfg.codeSource);
       }
 
@@ -6594,6 +6594,13 @@
             const finish = (newBrain, summary) => {
               if (settled) return;
               settled = true;
+              if (bot.remote) {
+                if (summary) {
+                  pushFeed(`${bot.name} (remote) learned: ${summary}`, '#7c3aed');
+                }
+                resolve();
+                return;
+              }
               const rec = saveBotBrainRecord(bot.slotId, bot.name, newBrain, report);
               const note = summary || (rec.meta.logs[0] ? rec.meta.logs[0].summary : '');
               if (note) {
@@ -6601,7 +6608,7 @@
               }
               resolve();
             };
-            const timer = setTimeout(() => finish(loadBotBrainRecord(bot.slotId, bot.name).data, ''), 320);
+            const timer = setTimeout(() => finish(bot.remote ? null : loadBotBrainRecord(bot.slotId, bot.name).data, ''), bot.remote ? 900 : 320);
             runner.onBrainSaved = (bData, summary) => {
               clearTimeout(timer);
               finish(bData, summary);
@@ -6610,7 +6617,7 @@
               runner.worker.postMessage({ type: 'match_end', report });
             } catch (_) {
               clearTimeout(timer);
-              finish(loadBotBrainRecord(bot.slotId, bot.name).data, '');
+              finish(bot.remote ? null : loadBotBrainRecord(bot.slotId, bot.name).data, '');
             }
           })
         );

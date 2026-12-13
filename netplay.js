@@ -204,7 +204,7 @@
     cfg.remote = true;
     cfg.name = g.bot;
     cfg.codeAuthor = `Online · ${g.player}`;
-    cfg.codeAlgorithm = `This robot's code runs on ${g.player}'s computer. Only its controls (throttle, turn, fire) are sent over the network.`;
+    cfg.codeAlgorithm = `This robot's code runs on ${g.player}'s computer. Only its controls (moveX/moveY/aimAngle or throttle/turn, fire, regen) are sent over the network.`;
     cfg.codeThoughts = 'Remote bot — source code stays private on the other computer.';
     cfg.codeSource = `const BOT = {\n  name: ${JSON.stringify(g.bot)},\n  author: ${JSON.stringify('Online · ' + g.player)},\n  algorithm: "Runs on your friend's computer (online 1v1).",\n  thoughts: "Source code stays on the remote computer.",\n  think() { return { throttle: 0, turn: 0, fire: false }; }\n};`;
     cfg.codeValid = true;
