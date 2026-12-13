@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=JetBrains+Mono:wght@500;700&family=Silkscreen:wght@400;700&display=swap" />
-  <link rel="stylesheet" href="style.css?v=15" />
+  <link rel="stylesheet" href="style.css?v=17" />
 </head>
 <body>
   <div class="app-shell">
@@ -29,8 +29,11 @@
       </div>
 
       <div class="top-right-controls">
-        <!-- Global Audio Toggles -->
+        <!-- Global Audio & Guide -->
         <div class="audio-controls">
+          <button type="button" id="btn-open-guide" class="ctrl-btn accent-ctrl" title="Game Guide, Power-Ups &amp; How Self-Learning AI Works">
+            ? Guide
+          </button>
           <button type="button" id="btn-bgm" class="ctrl-btn toggle-on" title="Toggle Background Music">
             <span class="dot"></span>
             BGM: ON
@@ -62,8 +65,16 @@
             Auto-Run Series
           </button>
 
+          <button type="button" id="btn-turbo-arena" class="ctrl-btn" title="Run fast lockstep headless matches to train &amp; benchmark bots in seconds">
+            Turbo Sim
+          </button>
+
           <button type="button" id="btn-open-leaderboard-arena" class="ctrl-btn accent-ctrl" title="View Multi-Match Tournament Leaderboard">
             Leaderboard
+          </button>
+
+          <button type="button" id="btn-touch-toggle" class="ctrl-btn" title="Toggle On-Screen Mobile Touch Controls">
+            Touch: Auto
           </button>
 
           <button type="button" id="btn-lidar" class="ctrl-btn toggle-on" title="Toggle LiDAR raycast visualization">
@@ -105,6 +116,14 @@
 
           <button type="button" id="btn-open-leaderboard-setup" class="btn btn-secondary" title="Open Multi-Match Tournament Leaderboard">
             Leaderboard
+          </button>
+
+          <button type="button" id="btn-turbo-setup" class="btn btn-secondary" title="Run fast lockstep headless simulations to train &amp; benchmark bots">
+            Turbo Sim
+          </button>
+
+          <button type="button" id="btn-share-challenge" class="btn btn-secondary" title="Copy a one-click Share Link containing your active bots, skins, rules, and seed">
+            Share Link
           </button>
 
           <button type="button" id="btn-quick-pvp" class="btn btn-secondary" title="Quick setup: 2 Human Players 1v1">
@@ -195,13 +214,28 @@
               </select>
             </label>
             <label class="rule-field">
+              <span>Player 2nd-Shot Aimbot</span>
+              <select id="rule-aimbot">
+                <option value="on" selected>ON (Arcade Assist)</option>
+                <option value="off">OFF (Fair Manual Aim)</option>
+              </select>
+            </label>
+            <label class="rule-field">
+              <span>Sudden Death Storm (s, 0=Off)</span>
+              <input id="rule-sudden-death" type="number" min="0" max="180" step="5" value="45" />
+            </label>
+            <label class="rule-field">
               <span>Maze Seed (Optional)</span>
               <input id="rule-seed" type="text" maxlength="24" placeholder="Random each match" />
             </label>
           </div>
           <div class="rules-editor-foot">
-            <span class="rules-foot-note">All physics, fixed-forward cannon rules, speed caps, and pillar boosts are strictly enforced by the arena engine.</span>
-            <button type="button" id="btn-reset-rules" class="ctrl-btn subtle">Reset Default Rules</button>
+            <span class="rules-foot-note">Equalized 78 px/s speed &amp; 4.0 rad/s turn rate across all AI &amp; Code Bots.</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" id="btn-arcade-preset" class="ctrl-btn">Arcade Player Preset</button>
+              <button type="button" id="btn-fair-preset" class="ctrl-btn">Fair PvP Preset</button>
+              <button type="button" id="btn-reset-rules" class="ctrl-btn subtle">Reset Default Rules</button>
+            </div>
           </div>
         </div>
       </section>
@@ -266,6 +300,7 @@
                     <button type="button" id="btn-victory-leaderboard" class="btn btn-accent">Leaderboard</button>
                     <button type="button" id="btn-open-analysis" class="btn btn-secondary">AI Analysis</button>
                     <button type="button" id="btn-victory-autotrain" class="btn btn-secondary" title="Auto-run remaining series matches at 4× speed">Auto-Run Series</button>
+                    <button type="button" id="btn-turbo-victory" class="btn btn-secondary" title="Run fast lockstep headless matches">Turbo Sim</button>
                     <button type="button" id="btn-rematch-new" class="btn btn-primary">New Match</button>
                     <button type="button" id="btn-rematch-same" class="btn btn-secondary">Same Maze</button>
                     <button type="button" id="btn-victory-setup" class="btn btn-ghost">Setup</button>
@@ -285,6 +320,17 @@
             <div class="legend-controls-hint">
               <span><strong>P1:</strong> WASD · Space · <strong>E</strong> Regen</span>
               <span><strong>P2:</strong> Arrows · Enter · <strong>.</strong> Regen</span>
+            </div>
+          </div>
+
+          <!-- Mobile / Touch Virtual Joystick & Action Pad -->
+          <div id="touch-controls-bar" class="touch-controls-bar hidden" aria-label="Mobile Touch Controls">
+            <div id="touch-joystick-base" class="touch-joystick-base" role="application" aria-label="Move Joystick">
+              <div id="touch-joystick-thumb" class="touch-joystick-thumb"></div>
+            </div>
+            <div class="touch-action-cluster">
+              <button type="button" id="touch-btn-regen" class="touch-action-btn regen-btn">REGEN (+10%)</button>
+              <button type="button" id="touch-btn-fire" class="touch-action-btn fire-btn">FIRE</button>
             </div>
           </div>
         </div>
@@ -372,6 +418,7 @@
             <input id="input-upload-js" type="file" accept=".js,.txt" class="hidden" />
           </label>
           <button type="button" id="btn-download-js" class="ctrl-btn" title="Export bot code as .js">Export .js</button>
+          <button type="button" id="btn-share-bot" class="ctrl-btn accent-ctrl" title="Copy a one-click Share Link for this bot &amp; skin">Share Bot</button>
         </div>
       </div>
 
@@ -406,7 +453,14 @@
           <div class="brain-panel-wrap">
             <div class="brain-header-bar">
               <div class="brain-stats-row" id="brain-stats-row"></div>
-              <button type="button" id="btn-reset-brain" class="btn btn-ghost btn-sm" title="Erase this bot's saved learning memory and reset to Gen 0">Reset Brain</button>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" id="btn-export-brain" class="btn btn-secondary btn-sm" title="Download this bot's trained brain as .json">Export .json</button>
+                <label class="btn btn-secondary btn-sm" for="input-import-brain" title="Load a saved .brain.json file" style="cursor:pointer;">
+                  Import .json
+                  <input id="input-import-brain" type="file" accept=".json" class="hidden" />
+                </label>
+                <button type="button" id="btn-reset-brain" class="btn btn-ghost btn-sm" title="Erase this bot's saved learning memory and reset to Gen 0">Reset Brain</button>
+              </div>
             </div>
             <div class="brain-grid">
               <div class="mind-card">
@@ -650,6 +704,118 @@
     </div>
   </div>
 
-  <script src="game.js?v=15"></script>
+  <!-- MODAL: INTERACTIVE GUIDE & SELF-LEARNING AI EXPLAINER -->
+  <div id="guide-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="guide-modal-title">
+    <div class="modal-dialog modal-xl">
+      <div class="modal-header">
+        <div>
+          <div class="code-modal-title-row">
+            <span class="studio-badge">PLAYER &amp; AI GUIDE</span>
+            <h3 id="guide-modal-title">How to Play &amp; Train Self-Learning Bots</h3>
+          </div>
+          <p class="modal-sub">Everything you need to know about controls, special walls, power-ups, LLM code battles, and how cross-match AI learning works.</p>
+        </div>
+        <button type="button" class="modal-close" id="btn-close-guide" aria-label="Close">×</button>
+      </div>
+      <div class="modal-tabs" id="guide-tabs">
+        <button type="button" class="modal-tab active" data-guide-tab="basics">Quick Start &amp; Controls</button>
+        <button type="button" class="modal-tab" data-guide-tab="mechanics">Walls &amp; Power-Ups</button>
+        <button type="button" class="modal-tab" data-guide-tab="codearena">AI Code Battles</button>
+        <button type="button" class="modal-tab" data-guide-tab="learning">How Self-Learning AI Works</button>
+      </div>
+      <div class="modal-body guide-modal-body" id="guide-modal-body"></div>
+      <div class="modal-footer">
+        <span class="modal-status">Tip: Press <strong>P</strong> to Pause or <strong>L</strong> to toggle LiDAR rays during any match.</span>
+        <div class="modal-footer-btns">
+          <button type="button" class="btn btn-primary" id="btn-close-guide-2">Got It!</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ONE-CLICK SHARE CHALLENGE / BOT PREVIEW -->
+  <div id="share-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <div>
+          <div class="code-modal-title-row">
+            <span class="studio-badge">SHARED CHALLENGE</span>
+            <h3 id="share-modal-title">Incoming Shared Bot / Arena Setup</h3>
+          </div>
+          <p class="modal-sub">Inspect the shared fighters, rules, and custom JS code below before running it in your sandbox.</p>
+        </div>
+        <button type="button" class="modal-close" id="btn-close-share" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body share-modal-body">
+        <div id="share-preview-summary" class="share-preview-summary"></div>
+        <div id="share-code-preview-wrap" class="share-code-preview-wrap hidden">
+          <span class="skin-section-label">Shared Bot Source Preview (Read-Only)</span>
+          <pre id="share-code-preview" class="brain-json-pre share-code-pre"></pre>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span class="modal-status" id="share-modal-status">Review and choose how to load</span>
+        <div class="modal-footer-btns">
+          <button type="button" class="btn btn-ghost" id="btn-share-dismiss">Dismiss</button>
+          <button type="button" class="btn btn-secondary" id="btn-share-accept-setup">Load into Setup</button>
+          <button type="button" class="btn btn-primary" id="btn-share-accept-battle">Accept &amp; Battle!</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: LOCKSTEP HEADLESS TURBO SIMULATOR -->
+  <div id="turbo-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="turbo-modal-title">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <div>
+          <div class="code-modal-title-row">
+            <span class="studio-badge">TURBO SIMULATOR</span>
+            <h3 id="turbo-modal-title">Lockstep Headless Training &amp; Benchmark</h3>
+          </div>
+          <p class="modal-sub">Runs full physics + lockstep Worker ticks with zero rendering so Code Bots evolve fast and never drop frames.</p>
+        </div>
+        <button type="button" class="modal-close" id="btn-close-turbo" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body turbo-modal-body">
+        <div class="turbo-controls-row">
+          <label class="turbo-count-label">
+            <span>Matches to Simulate</span>
+            <select id="turbo-count-select" class="select-input select-sm">
+              <option value="5">5 Matches (Quick)</option>
+              <option value="10" selected>10 Matches (Standard)</option>
+              <option value="25">25 Matches (Deep Evolution)</option>
+              <option value="50">50 Matches (Benchmark)</option>
+            </select>
+          </label>
+          <div style="display:flex;gap:8px;">
+            <button type="button" id="btn-turbo-start" class="btn btn-primary">Run Turbo Sim</button>
+            <button type="button" id="btn-turbo-stop" class="btn btn-ghost" disabled>Stop Early</button>
+          </div>
+        </div>
+        <div class="turbo-progress-track">
+          <div id="turbo-progress-fill" class="turbo-progress-fill"></div>
+        </div>
+        <div id="turbo-status-text" class="turbo-status-text">Ready</div>
+        <div id="turbo-standings-preview" class="turbo-standings-preview"></div>
+        <ul id="turbo-log-list" class="turbo-log-list"></ul>
+      </div>
+      <div class="modal-footer">
+        <span class="modal-status">Results automatically update Leaderboard &amp; persistent Bot Brains.</span>
+        <div class="modal-footer-btns">
+          <button type="button" id="btn-turbo-open-lb" class="btn btn-accent">Open Full Leaderboard</button>
+          <button type="button" class="btn btn-secondary" id="btn-close-turbo-2">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="js/shared-maze.js?v=17"></script>
+  <script src="js/sandbox.js?v=17"></script>
+  <script src="js/headless.js?v=17"></script>
+  <script src="js/share.js?v=17"></script>
+  <script src="js/touch.js?v=17"></script>
+  <script src="js/guide.js?v=17"></script>
+  <script src="game.js?v=17"></script>
 </body>
 </html>

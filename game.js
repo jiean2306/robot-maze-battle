@@ -15,6 +15,10 @@
   const REGEN_AMMO_COST = 3;
   const REGEN_HP_PCT = 0.10;
   const REGEN_COOLDOWN = 10.0;
+  const BOT_BASE_SPEED = 78;
+  const BOT_MAX_TURN_RATE = 4.0;
+  const BOT_ACCEL = 9.0;
+  const BOT_FIRE_COOLDOWN = 0.36;
 
   // Special Bullet-Triggered Wall Tiles (embedded in interior maze walls)
   const SPECIAL_TILE_TYPES = {
@@ -30,11 +34,14 @@
     reloadPerBullet: 1.5,
     maxHp: 100,
     playerHp: 300,
+    playerAimbot: true,
     bulletDamage: 18,
     bulletSpeed: 225,
     maxRange: 550,
     maxBounces: 3,
     fogOfWar: false,
+    suddenDeathStart: 45,
+    suddenDeathDps: 8,
     seed: ''
   };
 
@@ -296,12 +303,14 @@
 
     let bgmEnabled = true;
     let sfxEnabled = true;
+    let headlessSilent = false;
     let bgmInterval = null;
     let bgmStep = 0;
     let lastAccelTime = new Map();
     let lastDodgeTime = 0;
 
     function ensureContext() {
+      if (headlessSilent) return null;
       if (!audioCtx) {
         const AC = window.AudioContext || window.webkitAudioContext;
         if (!AC) return null;
@@ -333,10 +342,16 @@
     }
 
     function unlock() {
+      if (headlessSilent) return;
       const c = ensureContext();
       if (c && screenMode === 'arena' && !isPaused && !matchOver && bgmEnabled && !bgmInterval) {
         startBgm();
       }
+    }
+
+    function setHeadless(val) {
+      headlessSilent = Boolean(val);
+      if (headlessSilent) stopBgm();
     }
 
     function setBgmEnabled(val) {
@@ -434,7 +449,7 @@
     }
 
     function startBgm() {
-      if (!bgmEnabled) return;
+      if (headlessSilent || !bgmEnabled) return;
       ensureContext();
       stopBgm();
       const baseMs = 155; // ~97 BPM sixteenth-note feel
@@ -960,6 +975,7 @@
 
     return {
       unlock,
+      setHeadless,
       startBgm,
       stopBgm,
       refreshBgmTempo,
@@ -1072,88 +1088,108 @@
   const SAMPLE_CODE_BOTS = [
     {
       id: 'sample-hunter',
-      label: 'Example 1: Apex Interceptor (Lead Hunter)',
+      label: 'Example 1: Apex Interceptor (Holonomic Lead Hunter)',
       source: `const BOT = {
   name: "Apex-JS",
-  author: "Sample · Lead Hunter",
-  algorithm: "1. Threat Scan & Dodge: Inspects all incoming enemy bullets within 170px using perpendicular miss distance and closing time; if a bullet will hit within 1.1s, reverses or turns perpendicular with LiDAR clearance check.\\n2. Pathfinding Pursuit: Uses state.maze.findPath() to navigate corridor centers toward the lowest-HP / closest enemy while avoiding wall snags.\\n3. Fixed-Forward Lead Aiming: Predicts enemy position (pos + vel * flightTime), verifies clear line of sight, slows down slightly to align chassis tightly (< 0.08 rad), and conserves the last bullet unless within 270px or enemy is low HP.",
-  thoughts: "Because every bot has a fixed-forward cannon and only 3 bullets reloading at 1.5s each, spraying shots is fatal — you get caught empty while reloading. I designed Apex-JS to treat ammo as a scarce resource: navigate aggressively with A*, align the chassis smoothly onto a velocity-predicted lead point, and only pull the trigger when hit probability is high.",
+  author: "Sample · Holonomic Hunter",
+  algorithm: "1. Holonomic Evasion & Storm Safety: Computes perpendicular bullet dodge vectors and Sudden Death safe-zone pull without breaking forward cannon aim.\\n2. A* Pursuit + Power-Up Intercept: Uses maze.findPath() to chase low-HP targets or nearby drops.\\n3. Fixed-Forward Lead Aiming: Moves/strafes independently via { moveX, moveY } while rotating smoothly onto the predicted lead point via aimAngle.",
+  thoughts: "Using holonomic vector movement { moveX, moveY } plus engine aimAngle lets Apex-JS strafe around corners and dodge incoming fire at full 78 px/s speed while keeping its nose locked cleanly onto the enemy.",
   think(state) {
-    const { me, enemies, bullets, maze, rules, memory } = state;
+    const { me, enemies, bullets, powerups, traps, maze, rules, memory, arena } = state;
     const norm = a => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
     const dist = (x1, y1, x2, y2) => Math.hypot(x2 - x1, y2 - y1);
 
-    // 1. Dodge incoming bullets
+    let mx = 0, my = 0;
+    // 1. Storm boundary check
+    const sz = arena && arena.safeZone;
+    if (sz && (sz.active || sz.warning)) {
+      const sd = dist(me.x, me.y, sz.cx, sz.cy);
+      if (sd > sz.radius - 32 && sd > 1) {
+        mx += ((sz.cx - me.x) / sd) * 2.5;
+        my += ((sz.cy - me.y) / sd) * 2.5;
+      }
+    }
+
+    // 2. Dodge incoming bullets while keeping aim
     for (const b of bullets) {
       if (b.ownerId === me.id) continue;
       const rx = me.x - b.x, ry = me.y - b.y;
       const d = Math.hypot(rx, ry);
-      if (d > 175 || d < 1) continue;
-      const sp = Math.hypot(b.vx, b.vy) || 1;
+      if (d > 185 || d < 1) continue;
+      const sp = Math.hypot(b.vx, b.vy) || rules.bulletSpeed;
       const dx = b.vx / sp, dy = b.vy / sp;
       const along = rx * dx + ry * dy;
-      if (along < 0 || along / sp > 1.15) continue;
+      if (along < 0 || along / sp > 1.2) continue;
       const perp = rx * (-dy) + ry * dx;
-      if (Math.abs(perp) < me.radius + 20 && maze.hasLineOfSight(b.x, b.y, me.x, me.y)) {
-        const escapeAngle = Math.atan2(dx * (perp >= 0 ? 1 : -1), -dy * (perp >= 0 ? 1 : -1));
-        const diff = norm(escapeAngle - me.angle);
-        return { throttle: Math.abs(diff) > 1.6 ? -1 : 1, turn: Math.max(-1, Math.min(1, diff * 2.5)), fire: false, say: "DODGING!" };
+      if (Math.abs(perp) < me.radius + 24 && maze.hasLineOfSight(b.x, b.y, me.x, me.y)) {
+        const side = perp >= 0 ? 1 : -1;
+        mx += -dy * side * 2.2;
+        my += dx * side * 2.2;
       }
     }
 
-    if (!enemies.length) return { throttle: 0.4, turn: 0.5, fire: false };
+    for (const tr of traps) {
+      if (tr.ownerId === me.id || tr.dist > 52) continue;
+      mx += (me.x - tr.x) / (tr.dist || 1) * 1.8;
+      my += (me.y - tr.y) / (tr.dist || 1) * 1.8;
+    }
 
-    // 2. Pick best target (visible + low HP weighted)
-    let target = enemies[0];
-    let bestScore = -1e9;
+    if (!enemies.length) return { moveX: mx, moveY: my, aimAngle: me.angle + 0.4, fire: false };
+
+    // 3. Pick best target (visible + low HP weighted)
+    let target = enemies[0], bestScore = -1e9;
     for (const e of enemies) {
-      const s = (e.visible ? 160 : 0) - e.dist + (rules.maxHp - e.hp) * 2.2;
+      const s = (e.visible ? 170 : 0) - e.dist + (rules.maxHp - e.hp) * 2.4;
       if (s > bestScore) { bestScore = s; target = e; }
     }
 
-    // 3. If empty ammo, back off cleanly
-    if (me.ammo === 0) {
-      const away = Math.atan2(me.y - target.y, me.x - target.x);
-      const diff = norm(away - me.angle);
-      return { throttle: 0.9, turn: Math.max(-1, Math.min(1, diff * 2.2)), fire: false };
+    // 4. Smart Regen behind cover
+    if (me.regenCooldown <= 0 && me.ammo >= (rules.regenCost || 3) && me.hp < me.maxHp * 0.72 && !target.visible) {
+      return { moveX: mx, moveY: my, aimAngle: me.angle, fire: false, regen: true, say: "REGEN!" };
     }
 
-    // 4. Direct LOS lead shot
-    if (target.visible) {
-      const flight = Math.min(1.4, target.dist / rules.bulletSpeed);
-      const px = target.x + target.vx * flight * 0.82;
-      const py = target.y + target.vy * flight * 0.82;
-      const aimAngle = Math.atan2(py - me.y, px - me.x);
-      const err = norm(aimAngle - me.angle);
-      const clear = maze.hasLineOfSight(me.x, me.y, px, py);
-      const maxShootDist = me.ammo === 1 ? (target.hp <= rules.bulletDamage * 2 ? 430 : 270) : 390;
-
-      if (clear && target.dist <= maxShootDist && me.fireCooldown <= 0.35) {
-        const readyToFire = Math.abs(err) < 0.08 && me.fireCooldown <= 0;
-        return {
-          throttle: target.dist < 105 ? -0.4 : (Math.abs(err) < 0.35 ? 0.65 : 0.15),
-          turn: Math.max(-1, Math.min(1, err * 3.2)),
-          fire: readyToFire,
-          say: readyToFire && me.ammo === 1 ? "LAST SHOT!" : undefined
-        };
-      }
+    // 5. Pathfind to nearby power-up or enemy
+    let goal = target;
+    if (powerups.length > 0) {
+      const nearP = powerups.slice().sort((a, b) => a.dist - b.dist)[0];
+      if (nearP && nearP.dist < 240) goal = nearP;
     }
-
-    // 5. Navigate via built-in A* pathfinder
-    if (!memory.path || !memory.path.length || state.time - (memory.pathAt || 0) > 0.45) {
-      memory.path = maze.findPath(me.x, me.y, target.x, target.y);
+    if (!memory.path || !memory.path.length || state.time - (memory.pathAt || 0) > 0.35) {
+      memory.path = maze.findPath(me.x, me.y, goal.x, goal.y);
       memory.pathAt = state.time;
     }
     while (memory.path.length > 1 && dist(me.x, me.y, memory.path[0].x, memory.path[0].y) < 22) {
       memory.path.shift();
     }
-    const wp = memory.path[0] || target;
-    const steer = norm(Math.atan2(wp.y - me.y, wp.x - me.x) - me.angle);
-    return {
-      throttle: Math.abs(steer) > 1.3 ? 0.2 : 1.0,
-      turn: Math.max(-1, Math.min(1, steer * 2.6)),
-      fire: false
-    };
+    const wp = memory.path[0] || goal;
+    const wdx = wp.x - me.x, wdy = wp.y - me.y, wd = Math.hypot(wdx, wdy) || 1;
+    mx += wdx / wd;
+    my += wdy / wd;
+
+    // 6. Aim & Fire
+    let aimAngle = Math.atan2(wdy, wdx);
+    let fire = false;
+    const hasPenetrate = me.buffs.weaponType === 'penetrate' && me.buffs.weaponCharges > 0;
+    const hasLaser = me.buffs.weaponType === 'laser' && me.buffs.weaponCharges > 0;
+    const muzzleOk = ang => hasPenetrate || !maze.isWall(Math.floor((me.x + Math.cos(ang) * 19) / 20), Math.floor((me.y + Math.sin(ang) * 19) / 20));
+
+    if ((target.visible || hasPenetrate) && !target.reflecting) {
+      const projSpd = hasLaser ? 1e6 : rules.bulletSpeed;
+      const flight = hasLaser ? 0 : Math.min(1.3, target.dist / projSpd);
+      let px = target.x + target.vx * flight * 0.88;
+      let py = target.y + target.vy * flight * 0.88;
+      if (!hasPenetrate && !maze.hasLineOfSight(me.x, me.y, px, py)) { px = target.x; py = target.y; }
+      aimAngle = Math.atan2(py - me.y, px - me.x);
+      const err = Math.abs(norm(aimAngle - me.angle));
+      const maxRange = hasLaser ? 640 : (me.ammo === 1 && target.hp > rules.bulletDamage * 2 ? 270 : rules.maxRange - 25);
+      fire = me.ammo > 0 && !me.reloading && me.fireCooldown <= 0 && err < 0.08 && target.dist <= maxRange && muzzleOk(me.angle);
+      if (target.dist < 135) {
+        mx -= Math.cos(aimAngle) * 1.1;
+        my -= Math.sin(aimAngle) * 1.1;
+      }
+    }
+
+    return { moveX: mx, moveY: my, aimAngle, fire, say: fire && me.ammo === 1 ? "LAST SHOT!" : undefined };
   }
 };`
     },
@@ -1163,76 +1199,103 @@
       source: `const BOT = {
   name: "Prism-JS",
   author: "Sample · Ricochet Math",
-  algorithm: "1. 1-Bounce Ray Solver: Sweeps 36 angles using state.maze.castRay() and mirrors each wall hit across the wall normal to find real bank shots around corners — prioritizing bounces off central reinforced pillars (isPillar) for the +15% damage & +8% speed boost!\\n2. Safe Corner Holding: When a bank shot is found while out of enemy line of sight, brakes and rotates the chassis cleanly onto the reflection angle to strike without taking return fire.\\n3. Fallback A* Hunting: Advances toward mid-range corners around enemies when no bank shot is available.",
-  thoughts: "Direct corridor duels trade HP 1-for-1, which is risky in a 4-bot battle. By exploiting the arena's up-to-3 wall bounce physics and reinforced central pillar supercharge, Prism-JS can deal damage around cover while staying completely shielded from direct enemy sightlines.",
+  algorithm: "1. Exact traceShot() Multi-Bounce Solver: Evaluates 36 angles using maze.traceShot() + segmentCircleHit(), prioritizing +15% Pillar boosts and 3× Splitter/Turbo/Range special walls.\\n2. Holonomic Cover Strafe: Moves to safe angles and dodges bullets via { moveX, moveY } while snapping aimAngle directly onto the bank-shot line.\\n3. Storm Awareness: Pulls inward if Sudden Death activates.",
+  thoughts: "With full vector movement and traceShot() simulation, Prism-JS can peek corners just enough to fire boosted multi-bounce shots while dodging return fire.",
   think(state) {
-    const { me, enemies, maze, rules, memory } = state;
+    const { me, enemies, bullets, maze, rules, memory, arena } = state;
     const norm = a => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
-    if (!enemies.length) return { throttle: 0.3, turn: 0.4, fire: false };
+    let mx = 0, my = 0;
 
+    const sz = arena && arena.safeZone;
+    if (sz && (sz.active || sz.warning)) {
+      const sd = Math.hypot(me.x - sz.cx, me.y - sz.cy);
+      if (sd > sz.radius - 30 && sd > 1) {
+        mx += ((sz.cx - me.x) / sd) * 2.4;
+        my += ((sz.cy - me.y) / sd) * 2.4;
+      }
+    }
+
+    for (const b of bullets) {
+      if (b.ownerId === me.id) continue;
+      const rx = me.x - b.x, ry = me.y - b.y;
+      const d = Math.hypot(rx, ry);
+      if (d > 190 || d < 1) continue;
+      const sp = Math.hypot(b.vx, b.vy) || rules.bulletSpeed;
+      const dx = b.vx / sp, dy = b.vy / sp;
+      const along = rx * dx + ry * dy;
+      if (along < 0 || along / sp > 1.2) continue;
+      const perp = rx * (-dy) + ry * dx;
+      if (Math.abs(perp) < me.radius + 24) {
+        const side = perp >= 0 ? 1 : -1;
+        mx += -dy * side * 2.2;
+        my += dx * side * 2.2;
+      }
+    }
+
+    if (!enemies.length) return { moveX: mx, moveY: my, aimAngle: me.angle + 0.4, fire: false };
     const target = enemies.reduce((a, b) => (a.dist < b.dist ? a : b));
+    const muzzleOk = ang => !maze.isWall(Math.floor((me.x + Math.cos(ang) * 19) / 20), Math.floor((me.y + Math.sin(ang) * 19) / 20));
 
-    // Probe for a 1-bounce bank shot every 0.18s
-    if (me.ammo > 0 && state.time - (memory.probeAt || 0) > 0.18) {
+    // Probe 36-angle multi-bounce bank shots using exact maze.traceShot()
+    if (me.reloading || me.ammo <= 0) {
+      memory.bankAngle = null;
+    } else if (state.time - (memory.probeAt || 0) > 0.16) {
       memory.probeAt = state.time;
       memory.bankAngle = null;
-      memory.bankPillar = false;
+      memory.bankTag = '';
       const steps = 36;
       let bestScore = -1e9;
+      const hasUltra = me.buffs.weaponType === 'ultra_ricochet' && me.buffs.weaponCharges > 0;
+      const sRange = hasUltra ? 1350 : rules.maxRange - 15;
+      const sBounces = hasUltra ? 5 : Math.min(3, rules.maxBounces);
       for (let i = 0; i < steps; i++) {
-        const ang = (i / steps) * Math.PI * 2;
-        const h1 = maze.castRay(me.x, me.y, ang, Math.min(340, rules.maxRange - 60));
-        if (!h1.hit || h1.dist < 22) continue;
-        const dx = Math.cos(ang), dy = Math.sin(ang);
-        const rdx = h1.nx !== 0 ? -dx : dx;
-        const rdy = h1.ny !== 0 ? -dy : dy;
-        const rAng = Math.atan2(rdy, rdx);
-        const rem = rules.maxRange - h1.dist - 20;
-        const h2 = maze.castRay(h1.x + h1.nx, h1.y + h1.ny, rAng, rem);
-
-        for (const e of enemies) {
-          const ex = e.x - h1.x, ey = e.y - h1.y;
-          const proj = ex * rdx + ey * rdy;
-          if (proj < 10 || proj > h2.dist) continue;
-          const perp = Math.abs(ex * (-rdy) + ey * rdx);
-          if (perp < me.radius + 7) {
-            const sc = (h1.isPillar ? 220 : 120) - (h1.dist + proj) * 0.25 + (!e.visible ? 90 : 0);
-            if (sc > bestScore) {
-              bestScore = sc;
-              memory.bankAngle = ang;
-              memory.bankPillar = h1.isPillar;
+        const ang = -Math.PI + ((i + Math.random()) / steps) * Math.PI * 2;
+        if (!muzzleOk(ang)) continue;
+        const ox = me.x + Math.cos(ang) * 19, oy = me.y + Math.sin(ang) * 19;
+        const tr = maze.traceShot(ox, oy, ang, sRange, sBounces);
+        for (const seg of tr.segments) {
+          if (seg.bounceIndex < 1) continue;
+          for (const e of enemies) {
+            if (e.reflecting) continue;
+            if (maze.segmentCircleHit(seg.x1, seg.y1, seg.x2, seg.y2, e.x, e.y, 17) !== null) {
+              const specialBonus = tr.specialTilesHit.length * 60 + (tr.hitPillar ? 110 : 0);
+              const sc = 200 + specialBonus - seg.bounceIndex * 35 + (!e.visible ? 80 : 0);
+              if (sc > bestScore) {
+                bestScore = sc;
+                memory.bankAngle = ang;
+                memory.bankTag = tr.hitPillar ? 'PILLAR BANK!' : (tr.specialTilesHit.length ? 'SPECIAL BANK!' : 'CALCULATED!');
+              }
             }
           }
         }
       }
     }
 
-    // Execute bank shot if found!
-    if (me.ammo > 0 && memory.bankAngle !== null && (!target.visible || memory.bankPillar)) {
-      const err = norm(memory.bankAngle - me.angle);
-      const fire = Math.abs(err) < 0.065 && me.fireCooldown <= 0;
+    if (me.ammo > 0 && !me.reloading && memory.bankAngle !== null && (!target.visible || me.ammo >= 2)) {
+      const err = Math.abs(norm(memory.bankAngle - me.angle));
+      const fire = err < 0.065 && me.fireCooldown <= 0 && muzzleOk(me.angle);
       return {
-        throttle: 0.05,
-        turn: Math.max(-1, Math.min(1, err * 3.5)),
+        moveX: mx * 0.6,
+        moveY: my * 0.6,
+        aimAngle: memory.bankAngle,
         fire,
-        say: fire ? (memory.bankPillar ? "PILLAR BOOST!" : "CALCULATED!") : undefined
+        say: fire ? memory.bankTag : undefined
       };
     }
 
-    // Direct shot if visible & in safe range
-    if (me.ammo > 0 && target.visible && target.dist < 380) {
-      const aim = Math.atan2(target.y - me.y, target.x - me.x);
-      const err = norm(aim - me.angle);
-      const fire = Math.abs(err) < 0.075 && me.fireCooldown <= 0 && (me.ammo >= 2 || target.dist < 250);
-      return {
-        throttle: target.dist < 140 ? -0.6 : 0.35,
-        turn: Math.max(-1, Math.min(1, err * 3.0)),
-        fire
-      };
+    if (me.ammo > 0 && !me.reloading && target.visible && !target.reflecting && target.dist < 400) {
+      const flight = Math.min(1.2, target.dist / rules.bulletSpeed);
+      const aim = Math.atan2(target.y + target.vy * flight * 0.85 - me.y, target.x + target.vx * flight * 0.85 - me.x);
+      const err = Math.abs(norm(aim - me.angle));
+      const fire = err < 0.075 && me.fireCooldown <= 0 && muzzleOk(me.angle) && (me.ammo >= 2 || target.dist < 260);
+      if (target.dist < 170) {
+        mx -= Math.cos(aim) * 0.9;
+        my -= Math.sin(aim) * 0.9;
+      }
+      return { moveX: mx, moveY: my, aimAngle: aim, fire };
     }
 
-    // Move toward target via A*
-    if (!memory.path || !memory.path.length || state.time - (memory.pathAt || 0) > 0.5) {
+    if (!memory.path || !memory.path.length || state.time - (memory.pathAt || 0) > 0.4) {
       memory.path = maze.findPath(me.x, me.y, target.x, target.y);
       memory.pathAt = state.time;
     }
@@ -1240,120 +1303,127 @@
       memory.path.shift();
     }
     const wp = memory.path[0] || target;
-    const steer = norm(Math.atan2(wp.y - me.y, wp.x - me.x) - me.angle);
-    return {
-      throttle: Math.abs(steer) > 1.2 ? 0.2 : 0.9,
-      turn: Math.max(-1, Math.min(1, steer * 2.5)),
-      fire: false
-    };
+    const dx = wp.x - me.x, dy = wp.y - me.y, d = Math.hypot(dx, dy) || 1;
+    mx += dx / d;
+    my += dy / d;
+    return { moveX: mx, moveY: my, aimAngle: Math.atan2(dy, dx), fire: false };
   }
 };`
     },
     {
       id: 'sample-evader',
-      label: 'Example 3: Ghost Sentinel (Kiting Counter-Sniper)',
+      label: 'Example 3: Ghost Sentinel (Holonomic Counter-Sniper)',
       source: `const BOT = {
   name: "Ghost-JS",
   author: "Sample · Counter-Sniper",
-  algorithm: "1. High-Sensitivity Evasion: Scans all enemy bullets within 220px and dashes perpendicular to any threat vector before it arrives.\\n2. Reverse Kiting: When an enemy gets within 220px in direct line of sight, drives in reverse while keeping its fixed-forward nose locked onto the enemy — forcing pursuers to chase straight into incoming shots!\\n3. Patience Discipline: Holds fire when ammo is 1 unless enemy HP <= 36 or range < 230px.",
-  thoughts: "With fixed-forward cannons, reversing while facing an aggressive rusher is a massive tactical advantage: you maintain full aiming alignment while opening distance and avoiding close-quarters trades. Surviving early skirmishes with high HP gives Ghost-JS a huge edge in the final 1v1.",
+  algorithm: "1. Perpendicular Strafe Kiting: Maintains optimal 240-360px sniper spacing using holonomic { moveX, moveY } while keeping aimAngle locked onto the enemy's predicted path.\\n2. High-Sensitivity Evasion & Regen: Dodges incoming projectiles cleanly and triggers Regen behind cover when HP < 75%.\\n3. Storm Centering: Stays well inside Sudden Death safeZone.",
+  thoughts: "Separating movement from aim transforms kiting: Ghost-JS can circle-strafe and retreat around pillars at full speed without losing a single frame of cannon alignment.",
   think(state) {
-    const { me, enemies, bullets, maze, rules, memory } = state;
+    const { me, enemies, bullets, powerups, maze, rules, memory, arena } = state;
     const norm = a => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
+    let mx = 0, my = 0;
 
-    // 1. High-priority bullet evasion
+    const sz = arena && arena.safeZone;
+    if (sz && (sz.active || sz.warning)) {
+      const sd = Math.hypot(me.x - sz.cx, me.y - sz.cy);
+      if (sd > sz.radius - 35 && sd > 1) {
+        mx += ((sz.cx - me.x) / sd) * 2.5;
+        my += ((sz.cy - me.y) / sd) * 2.5;
+      }
+    }
+
     for (const b of bullets) {
       if (b.ownerId === me.id) continue;
       const rx = me.x - b.x, ry = me.y - b.y;
       const d = Math.hypot(rx, ry);
       if (d > 220 || d < 1) continue;
-      const sp = Math.hypot(b.vx, b.vy) || 1;
+      const sp = Math.hypot(b.vx, b.vy) || rules.bulletSpeed;
       const dx = b.vx / sp, dy = b.vy / sp;
       const along = rx * dx + ry * dy;
       if (along < 0 || along / sp > 1.35) continue;
       const perp = rx * (-dy) + ry * dx;
       if (Math.abs(perp) < me.radius + 26 && maze.hasLineOfSight(b.x, b.y, me.x, me.y)) {
         const side = perp >= 0 ? 1 : -1;
-        const esc = Math.atan2(dx * side, -dy * side);
-        const diff = norm(esc - me.angle);
-        return { throttle: Math.abs(diff) > 1.57 ? -1 : 1, turn: Math.max(-1, Math.min(1, diff * 2.8)), fire: false, say: "SLIPPED!" };
+        mx += -dy * side * 2.4;
+        my += dx * side * 2.4;
       }
     }
 
-    if (!enemies.length) return { throttle: 0, turn: 0.3, fire: false };
-
+    if (!enemies.length) return { moveX: mx, moveY: my, aimAngle: me.angle + 0.3, fire: false };
     const visible = enemies.filter(e => e.visible);
     const target = (visible.length ? visible : enemies).reduce((a, b) => (a.dist < b.dist ? a : b));
 
-    // 2. Reverse-kite while facing visible enemy!
-    if (target.visible) {
-      const flight = Math.min(1.4, target.dist / rules.bulletSpeed);
-      const px = target.x + target.vx * flight * 0.9;
-      const py = target.y + target.vy * flight * 0.9;
-      const aim = Math.atan2(py - me.y, px - me.x);
-      const err = norm(aim - me.angle);
-
-      const canFire =
-        me.ammo > 0 &&
-        me.fireCooldown <= 0 &&
-        Math.abs(err) < 0.065 &&
-        maze.hasLineOfSight(me.x, me.y, px, py) &&
-        (me.ammo >= 2 ? target.dist < 470 : (target.hp <= 36 || target.dist < 240));
-
-      let throttle = 0;
-      if (target.dist < 230 || me.ammo === 0) throttle = -0.95; // reverse kite!
-      else if (target.dist > 390) throttle = 0.7;
-
-      return {
-        throttle,
-        turn: Math.max(-1, Math.min(1, err * 3.4)),
-        fire: canFire,
-        say: canFire ? "SNIPED!" : undefined
-      };
+    if (me.regenCooldown <= 0 && me.ammo >= (rules.regenCost || 3) && me.hp < me.maxHp * 0.75 && (!target.visible || me.hp < me.maxHp * 0.45)) {
+      return { moveX: mx, moveY: my, aimAngle: me.angle, fire: false, regen: true, say: "TACTICAL REGEN" };
     }
 
-    // 3. Patrol toward center / enemy lane
-    if (!memory.path || !memory.path.length || state.time - (memory.pathAt || 0) > 0.6) {
-      memory.path = maze.findPath(me.x, me.y, target.x, target.y);
+    if (target.visible && !target.reflecting) {
+      const flight = Math.min(1.4, target.dist / rules.bulletSpeed);
+      const px = target.x + target.vx * flight * 0.92;
+      const py = target.y + target.vy * flight * 0.92;
+      const aimAngle = Math.atan2(py - me.y, px - me.x);
+      const err = Math.abs(norm(aimAngle - me.angle));
+      const muzzleOk = !maze.isWall(Math.floor((me.x + Math.cos(me.angle) * 19) / 20), Math.floor((me.y + Math.sin(me.angle) * 19) / 20));
+      const canFire = me.ammo > 0 && !me.reloading && me.fireCooldown <= 0 && err < 0.065 && muzzleOk &&
+        maze.hasLineOfSight(me.x, me.y, px, py) &&
+        (me.ammo >= 2 ? target.dist < 480 : (target.hp <= 36 || target.dist < 250));
+
+      const strafeDir = Math.sin(state.time * 1.4) >= 0 ? 1 : -1;
+      mx += -Math.sin(aimAngle) * strafeDir * 0.75;
+      my += Math.cos(aimAngle) * strafeDir * 0.75;
+      if (target.dist < 240 || me.ammo === 0) {
+        mx -= Math.cos(aimAngle) * 1.1;
+        my -= Math.sin(aimAngle) * 1.1;
+      } else if (target.dist > 390) {
+        mx += Math.cos(aimAngle) * 0.7;
+        my += Math.sin(aimAngle) * 0.7;
+      }
+      return { moveX: mx, moveY: my, aimAngle, fire: canFire, say: canFire ? "SNIPED!" : undefined };
+    }
+
+    let goal = target;
+    if (powerups.length > 0) {
+      const nearP = powerups.slice().sort((a, b) => a.dist - b.dist)[0];
+      if (nearP && nearP.dist < 230) goal = nearP;
+    }
+    if (!memory.path || !memory.path.length || state.time - (memory.pathAt || 0) > 0.45) {
+      memory.path = maze.findPath(me.x, me.y, goal.x, goal.y);
       memory.pathAt = state.time;
     }
     while (memory.path.length > 1 && Math.hypot(memory.path[0].x - me.x, memory.path[0].y - me.y) < 22) {
       memory.path.shift();
     }
-    const wp = memory.path[0] || target;
-    const steer = norm(Math.atan2(wp.y - me.y, wp.x - me.x) - me.angle);
-    return {
-      throttle: Math.abs(steer) > 1.25 ? 0.2 : 0.85,
-      turn: Math.max(-1, Math.min(1, steer * 2.5)),
-      fire: false
-    };
+    const wp = memory.path[0] || goal;
+    const dx = wp.x - me.x, dy = wp.y - me.y, d = Math.hypot(dx, dy) || 1;
+    mx += dx / d;
+    my += dy / d;
+    return { moveX: mx, moveY: my, aimAngle: Math.atan2(dy, dx), fire: false };
   }
 };`
     },
     {
       id: 'rl_evobot',
-      label: 'Self-Learning RL EvoBot (Adaptive Bandit + Weights)',
+      label: 'Self-Learning RL EvoBot (Holonomic Bandit + Weights)',
       source: `const BOT = {
-  name: "Gemini",
+  name: "EvoBot",
   author: "Self-Learning RL EvoBot",
-  algorithm: "1. Persistent Evolutionary Brain (state.brain): Maintains tunable policy parameters (aimTolerance, leadFactor, dodgeDist, preferredRange, powerupGreed, bankBias, regenHpFrac) plus a 3-arm UCB1 Strategy Bandit (hunter, ricochet, powerup_control) persisted across matches.\\n2. Real-Time Online Learning (state.events): Every tick processes live combat events — tightening aim tolerance after misses, widening dodge radius after taking hits, and adapting to bank shots.\\n3. Cross-Match Evolution (onMatchEnd): Evaluates fitness (wins, kills, damage, accuracy, survival), reinforces the best policy, applies diagnostic mutations when losing, and logs brain.summary every generation.",
-  thoughts: "Static scripts plateau quickly against evolving rivals. By pairing a UCB1 multi-armed strategy bandit with live event-driven micro-calibration and evolutionary hill-climbing in onMatchEnd(report, brain), this robot continuously adapts its shooting discipline, dodging distance, regen timing, and ricochet aggression match after match.",
+  algorithm: "1. Persistent Evolutionary Brain (state.brain): Tunes 7 tactical weights + a 3-arm UCB1 Strategy Bandit (hunter, ricochet, powerup_control) persisted across matches.\\n2. Holonomic Strafe & Live Events: Uses { moveX, moveY, aimAngle } to dodge perpendicular and respect Sudden Death storm boundaries while adapting weights mid-match from state.events.\\n3. Cross-Match Evolution (onMatchEnd): Scores fitness, reinforces the top policy, applies diagnostic mutations when losing, and logs brain.summary.",
+  thoughts: "Pairing holonomic vector control with a UCB1 bandit, live event calibration, and evolutionary hill-climbing lets EvoBot out-strafe static bots and continuously sharpen its aim, dodging, and power-up timing across generations.",
   think(state) {
-    const { me, enemies, bullets, powerups, traps, maze, rules, memory, brain, events } = state;
+    const { me, enemies, bullets, powerups, traps, maze, rules, memory, brain, events, arena } = state;
     const norm = a => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
     const dist = (x1, y1, x2, y2) => Math.hypot(x2 - x1, y2 - y1);
 
-    // 1. Initialize persistent self-learning brain on Generation 1
     if (!brain.initialized) {
       brain.initialized = true;
       brain.gen = 1;
       brain.weights = {
-        aimTolerance: 0.10,
+        aimTolerance: 0.095,
         leadFactor: 0.90,
-        dodgeDist: 175,
-        preferredRange: 245,
-        powerupGreed: 0.70,
-        bankBias: 0.55,
+        dodgeDist: 185,
+        preferredRange: 235,
+        powerupGreed: 0.78,
+        bankBias: 0.58,
         regenHpFrac: 0.72
       };
       brain.bestFitness = -1e9;
@@ -1363,10 +1433,9 @@
         ricochet: { n: 0, reward: 0 },
         powerup_control: { n: 0, reward: 0 }
       };
-      brain.summary = "Gen 1 initialized: baseline UCB1 bandit & tunable weights.";
+      brain.summary = "Gen 1 initialized: holonomic UCB1 bandit & tunable weights.";
     }
 
-    // Choose strategy arm once per match using UCB1 bandit
     if (!memory.arm) {
       const names = Object.keys(brain.arms);
       const totalPlays = names.reduce((s, k) => s + brain.arms[k].n, 0) + 1;
@@ -1378,40 +1447,32 @@
       }
       memory.arm = bestArm;
       brain.activeArm = bestArm;
-      memory.liveMisses = 0;
-      memory.liveHits = 0;
     }
 
     const w = brain.weights;
-
-    // 2. Real-time online adaptation from live combat events!
     if (events && events.length) {
       for (const ev of events) {
-        if (ev.type === 'shot_missed') {
-          memory.liveMisses++;
-          w.aimTolerance = Math.max(0.055, w.aimTolerance - 0.004);
-        } else if (ev.type === 'hit_dealt') {
-          memory.liveHits++;
-          w.aimTolerance = Math.min(0.14, w.aimTolerance + 0.002);
-        } else if (ev.type === 'hit_taken') {
-          w.dodgeDist = Math.min(235, w.dodgeDist + 6);
+        if (ev.type === 'shot_missed') w.aimTolerance = Math.max(0.055, w.aimTolerance - 0.004);
+        else if (ev.type === 'hit_dealt') w.aimTolerance = Math.min(0.13, w.aimTolerance + 0.002);
+        else if (ev.type === 'hit_taken') {
+          w.dodgeDist = Math.min(240, w.dodgeDist + 6);
           if (ev.bounces > 0) w.bankBias = Math.min(0.95, w.bankBias + 0.04);
         }
       }
     }
 
-    // 3. Smart Regen: consume 3 ammo -> +10% current HP when safely behind cover
-    const visibleEnemies = enemies.filter(e => e.visible);
-    if (
-      me.regenCooldown <= 0 &&
-      me.ammo >= (rules.regenCost || 3) &&
-      me.hp < me.maxHp * w.regenHpFrac &&
-      (visibleEnemies.length === 0 || me.hp < me.maxHp * 0.42)
-    ) {
-      return { throttle: -0.6, turn: 0.4, fire: false, regen: true, say: "ADAPTIVE REGEN!" };
+    let mx = 0, my = 0;
+    const sz = arena && arena.safeZone;
+    if (sz && (sz.active || sz.warning)) {
+      const sd = dist(me.x, me.y, sz.cx, sz.cy);
+      if (sd > sz.radius - 30 && sd > 1) {
+        mx += ((sz.cx - me.x) / sd) * 2.5;
+        my += ((sz.cy - me.y) / sd) * 2.5;
+      }
     }
 
-    // 4. Proactive bullet dodging + enemy trap avoidance
+    // Proactive perpendicular bullet dodging (non-blocking — preserves aim!)
+    let urgentDodge = false;
     for (const b of bullets) {
       if (b.ownerId === me.id) continue;
       const rx = me.x - b.x, ry = me.y - b.y;
@@ -1421,32 +1482,36 @@
       const bdx = b.vx / bspd, bdy = b.vy / bspd;
       const proj = rx * bdx + ry * bdy;
       if (proj < 0 || proj > w.dodgeDist) continue;
-      const perp = Math.abs(rx * (-bdy) + ry * bdx);
-      if (perp < 28 && proj / bspd < 1.15) {
-        const side = (rx * (-bdy) + ry * bdx) >= 0 ? 1 : -1;
-        const dodgeAng = Math.atan2(bdy, bdx) + side * Math.PI * 0.5;
-        const err = norm(dodgeAng - me.angle);
-        return {
-          throttle: Math.abs(err) > 1.7 ? -0.95 : 1.0,
-          turn: Math.max(-1, Math.min(1, err * 3.0)),
-          fire: false
-        };
+      const perp = rx * (-bdy) + ry * bdx;
+      if (Math.abs(perp) < 30 && proj / bspd < 1.2) {
+        const side = perp >= 0 ? 1 : -1;
+        mx += -bdy * side * 2.4;
+        my += bdx * side * 2.4;
+        urgentDodge = true;
       }
     }
 
     for (const tr of traps) {
       if (tr.ownerId === me.id || tr.dist > 54) continue;
-      const away = Math.atan2(me.y - tr.y, me.x - tr.x);
-      const err = norm(away - me.angle);
-      return { throttle: 0.9, turn: Math.max(-1, Math.min(1, err * 2.8)), fire: false };
+      mx += (me.x - tr.x) / (tr.dist || 1) * 2.0;
+      my += (me.y - tr.y) / (tr.dist || 1) * 2.0;
     }
 
-    if (!enemies.length) return { throttle: 0.4, turn: 0.4, fire: false };
+    if (!enemies.length) return { moveX: mx, moveY: my, aimAngle: me.angle + 0.4, fire: false };
 
-    // 5. Select target (prefer vulnerable/low-HP or visible enemy)
+    const visibleEnemies = enemies.filter(e => e.visible);
+    if (
+      me.regenCooldown <= 0 &&
+      me.ammo >= (rules.regenCost || 3) &&
+      me.hp < me.maxHp * w.regenHpFrac &&
+      (visibleEnemies.length === 0 || me.hp < me.maxHp * 0.42)
+    ) {
+      return { moveX: mx, moveY: my, aimAngle: me.angle, fire: false, regen: true, say: "ADAPTIVE REGEN!" };
+    }
+
     const target = enemies.slice().sort((a, b) => {
-      const sa = (a.visible ? 180 : 0) + (a.reloading || a.stunned ? 75 : 0) - a.dist + (1 - a.hp / (a.maxHp || 100)) * 160;
-      const sb = (b.visible ? 180 : 0) + (b.reloading || b.stunned ? 75 : 0) - b.dist + (1 - b.hp / (b.maxHp || 100)) * 160;
+      const sa = (a.visible ? 185 : 0) + (a.reloading || a.stunned ? 75 : 0) - a.dist + (1 - a.hp / (a.maxHp || 100)) * 165;
+      const sb = (b.visible ? 185 : 0) + (b.reloading || b.stunned ? 75 : 0) - b.dist + (1 - b.hp / (b.maxHp || 100)) * 165;
       return sb - sa;
     })[0];
 
@@ -1455,75 +1520,12 @@
     const hasUltra = me.buffs.weaponType === 'ultra_ricochet' && me.buffs.weaponCharges > 0;
     const muzzleOk = ang => hasPenetrate || !maze.isWall(Math.floor((me.x + Math.cos(ang) * 19) / 20), Math.floor((me.y + Math.sin(ang) * 19) / 20));
 
-    // 6. Direct Lead Aiming (or Penetrate through walls!)
-    if ((target.visible || hasPenetrate) && !target.reflecting) {
-      const projSpd = hasLaser ? 1e6 : hasUltra ? rules.bulletSpeed * 1.2 : rules.bulletSpeed;
-      const flight = hasLaser ? 0 : Math.min(1.3, target.dist / projSpd);
-      let px = target.x + target.vx * flight * w.leadFactor;
-      let py = target.y + target.vy * flight * w.leadFactor;
-      if (!hasPenetrate && !maze.hasLineOfSight(me.x, me.y, px, py)) { px = target.x; py = target.y; }
-
-      const aimAng = Math.atan2(py - me.y, px - me.x);
-      const err = norm(aimAng - me.angle);
-      const maxRange = hasLaser ? 640 : hasUltra ? 1300 : rules.maxRange - 25;
-      const readyShot =
-        me.ammo > 0 && !me.reloading && me.fireCooldown <= 0 &&
-        Math.abs(err) <= w.aimTolerance &&
-        target.dist <= maxRange &&
-        muzzleOk(me.angle);
-
-      let throttle = 0.75;
-      if (target.dist < w.preferredRange * 0.7) throttle = -0.6;
-      else if (Math.abs(err) > 0.45) throttle = 0.2;
-
-      return {
-        throttle,
-        turn: Math.max(-1, Math.min(1, err * 3.1)),
-        fire: readyShot,
-        say: readyShot && hasLaser ? "LASER!" : undefined
-      };
-    }
-
-    // 7. Ricochet & Special Wall Bank Shot solver (using maze.traceShot!)
-    if (me.ammo > 0 && !me.reloading && !target.reflecting && (memory.arm === 'ricochet' || w.bankBias > 0.45) && target.dist < 490) {
-      if (!memory.bankAt || state.time - memory.bankAt > 0.22) {
-        memory.bankAt = state.time;
-        memory.bankAng = null;
-        const shotRange = hasLaser ? 650 : hasUltra ? 1350 : rules.maxRange - 20;
-        const shotBounces = hasLaser ? 2 : hasUltra ? 5 : Math.min(2, rules.maxBounces);
-        const samples = 24;
-        for (let i = 0; i < samples; i++) {
-          const ang = -Math.PI + ((i + Math.random()) / samples) * Math.PI * 2;
-          if (!muzzleOk(ang)) continue;
-          const mx = me.x + Math.cos(ang) * 19, my = me.y + Math.sin(ang) * 19;
-          const tr = maze.traceShot(mx, my, ang, shotRange, shotBounces);
-          for (const seg of tr.segments) {
-            if (seg.bounceIndex >= 1 && maze.segmentCircleHit(seg.x1, seg.y1, seg.x2, seg.y2, target.x, target.y, 17) !== null) {
-              memory.bankAng = ang;
-              break;
-            }
-          }
-          if (memory.bankAng !== null) break;
-        }
-      }
-      if (memory.bankAng !== null) {
-        const err = norm(memory.bankAng - me.angle);
-        const fireBank = Math.abs(err) < 0.08 && me.fireCooldown <= 0 && muzzleOk(me.angle);
-        return {
-          throttle: 0.1,
-          turn: Math.max(-1, Math.min(1, err * 3.2)),
-          fire: fireBank,
-          say: fireBank ? "RL BANK!" : undefined
-        };
-      }
-    }
-
-    // 8. Objective selection: Power-Up contest vs Target pursuit
+    // Navigation goal: Power-up contest vs Enemy pursuit
     let goal = target;
     const pMult = memory.arm === 'powerup_control' ? 1.45 : w.powerupGreed;
     if (powerups.length > 0) {
       const nearP = powerups.slice().sort((a, b) => a.dist - b.dist)[0];
-      if (nearP && nearP.dist < 290 * pMult) goal = nearP;
+      if (nearP && nearP.dist < 285 * pMult) goal = nearP;
     }
 
     if (!memory.path || !memory.path.length || state.time - (memory.pathAt || 0) > 0.35) {
@@ -1534,31 +1536,71 @@
       memory.path.shift();
     }
     const wp = memory.path[0] || goal;
-    const steer = norm(Math.atan2(wp.y - me.y, wp.x - me.x) - me.angle);
-
-    // Anti-stuck check
-    if (!memory.lastPos || state.time - (memory.stuckAt || 0) > 0.85) {
-      const moved = memory.lastPos ? dist(me.x, me.y, memory.lastPos.x, memory.lastPos.y) : 99;
-      memory.lastPos = { x: me.x, y: me.y };
-      memory.stuckAt = state.time;
-      if (moved < 10) memory.unstuckUntil = state.time + 0.45;
-    }
-    if (memory.unstuckUntil && state.time < memory.unstuckUntil) {
-      return { throttle: -0.9, turn: 0.9, fire: false };
+    const wdx = wp.x - me.x, wdy = wp.y - me.y, wd = Math.hypot(wdx, wdy) || 1;
+    if (!urgentDodge) {
+      mx += wdx / wd;
+      my += wdy / wd;
     }
 
-    return {
-      throttle: Math.abs(steer) > 1.3 ? 0.15 : 0.95,
-      turn: Math.max(-1, Math.min(1, steer * 2.7)),
-      fire: false
-    };
+    let aimAngle = Math.atan2(wdy, wdx);
+    let fire = false;
+    let sayTxt;
+
+    if ((target.visible || hasPenetrate) && !target.reflecting) {
+      const projSpd = hasLaser ? 1e6 : hasUltra ? rules.bulletSpeed * 1.2 : rules.bulletSpeed;
+      const flight = hasLaser ? 0 : Math.min(1.3, target.dist / projSpd);
+      let px = target.x + target.vx * flight * w.leadFactor;
+      let py = target.y + target.vy * flight * w.leadFactor;
+      if (!hasPenetrate && !maze.hasLineOfSight(me.x, me.y, px, py)) { px = target.x; py = target.y; }
+      aimAngle = Math.atan2(py - me.y, px - me.x);
+      const err = Math.abs(norm(aimAngle - me.angle));
+      const maxRange = hasLaser ? 640 : hasUltra ? 1300 : rules.maxRange - 25;
+      fire = me.ammo > 0 && !me.reloading && me.fireCooldown <= 0 && err <= w.aimTolerance && target.dist <= maxRange && muzzleOk(me.angle);
+      if (fire && hasLaser) sayTxt = "LASER!";
+
+      // Strafe + standoff spacing while firing
+      const strafe = Math.sin(state.time * 1.7) >= 0 ? 1 : -1;
+      mx += -Math.sin(aimAngle) * strafe * 0.7;
+      my += Math.cos(aimAngle) * strafe * 0.7;
+      if (target.dist < w.preferredRange * 0.72 || me.ammo === 0) {
+        mx -= Math.cos(aimAngle) * 1.1;
+        my -= Math.sin(aimAngle) * 1.1;
+      }
+    } else if (me.ammo > 0 && !me.reloading && !target.reflecting && (memory.arm === 'ricochet' || w.bankBias > 0.45) && target.dist < 490) {
+      if (!memory.bankAt || state.time - memory.bankAt > 0.22) {
+        memory.bankAt = state.time;
+        memory.bankAng = null;
+        const shotRange = hasLaser ? 650 : hasUltra ? 1350 : rules.maxRange - 20;
+        const shotBounces = hasLaser ? 2 : hasUltra ? 5 : Math.min(2, rules.maxBounces);
+        const samples = 24;
+        for (let i = 0; i < samples; i++) {
+          const ang = -Math.PI + ((i + Math.random()) / samples) * Math.PI * 2;
+          if (!muzzleOk(ang)) continue;
+          const ox = me.x + Math.cos(ang) * 19, oy = me.y + Math.sin(ang) * 19;
+          const tr = maze.traceShot(ox, oy, ang, shotRange, shotBounces);
+          for (const seg of tr.segments) {
+            if (seg.bounceIndex >= 1 && maze.segmentCircleHit(seg.x1, seg.y1, seg.x2, seg.y2, target.x, target.y, 17) !== null) {
+              memory.bankAng = ang;
+              break;
+            }
+          }
+          if (memory.bankAng !== null) break;
+        }
+      }
+      if (memory.bankAng !== null) {
+        aimAngle = memory.bankAng;
+        const err = Math.abs(norm(memory.bankAng - me.angle));
+        fire = err < 0.08 && me.fireCooldown <= 0 && muzzleOk(me.angle);
+        if (fire) sayTxt = "RL BANK!";
+      }
+    }
+
+    return { moveX: mx, moveY: my, aimAngle, fire, say: sayTxt };
   },
   onMatchEnd(report, brain) {
     if (!brain.initialized) return brain;
     const armName = brain.activeArm || 'hunter';
     const arm = brain.arms[armName] || { n: 0, reward: 0 };
-
-    // Compute match fitness reward
     const fitness =
       (report.won ? 120 : 0) +
       report.kills * 45 +
@@ -1585,7 +1627,7 @@
         w[k] = w[k] * 0.35 + brain.bestWeights[k] * 0.65;
       }
       if (report.accuracy < 38 && report.shotsFired >= 3) {
-        w.aimTolerance = clamp(w.aimTolerance - 0.012, 0.055, 0.14);
+        w.aimTolerance = clamp(w.aimTolerance - 0.012, 0.055, 0.13);
         w.leadFactor = clamp(w.leadFactor + (Math.random() - 0.5) * 0.14, 0.72, 1.08);
         changes.push("tightened aimTol=" + w.aimTolerance.toFixed(3));
       }
@@ -1616,737 +1658,37 @@
     }
   ];
 
-  // ==================== DYNAMIC COPYABLE AI PROMPT GENERATOR ====================
+  // ==================== SHARED MAZE & SANDBOX DELEGATION ====================
+  const MazeCore = window.MazeBots.MazeCore;
+  const Sandbox = window.MazeBots.Sandbox;
+
   function generateAIPrompt() {
-    const r = arenaRules;
-    const fogLine = r.fogOfWar
-      ? 'ON — `state.enemies` ONLY contains enemies currently within 580px AND in direct Line-of-Sight. Use `state.memory` to remember last-seen positions & patrol corridors when no enemy is visible!'
-      : 'OFF — `state.enemies` contains ALL living enemies on the map (each has a boolean `visible` Line-of-Sight flag within 580px).';
-    const pillarDmg = Math.round(r.bulletDamage * 1.15);
-    const ultraSpeed = Math.round(r.bulletSpeed * 1.2);
-    const ultraRange = Math.max(1450, Math.round(r.maxRange * 2.5));
-    const ultraBounces = Math.max(8, r.maxBounces + 5);
-
-    return `You are competing in **Maze Bots**, a top-down 2D autonomous robot maze battle arena!
-Your mission is to engineer a championship-grade JavaScript robot that fully exploits the physics, geometry helpers, ricochet mechanics, power-ups, and tactical telemetry to defeat rival AI models (and optionally human players).
-
-================================================================
-1. ARENA GEOMETRY, COORDINATES & EXACT PHYSICS (STRICTLY ENFORCED)
-================================================================
-- **Arena & Grid**: 900x660 px canvas (45x33 tiles, \`TILE = 20px\`). Corridors are 3 tiles (60px) wide; robot radius = \`14px\` (leaving 16px clearance per side when centered — hugging walls risks corner snags!).
-- **FULLY RANDOMIZED SPAWNS EVERY MATCH**: Every robot spawns at a freshly randomized open maze location with randomized facing angle! NEVER hardcode corner spawn coordinates — always read \`state.me.x, state.me.y, state.me.angle\` and \`state.enemies\`.
-- **Coordinate System**: \`x\` increases right (0..900), \`y\` increases down (0..660). \`angle = 0\` faces East (+X), \`+PI/2\` faces South (+Y). Positive \`turn\` rotates clockwise (\`+angle\`), negative \`turn\` rotates counter-clockwise (\`-angle\`).
-- **FIXED-FORWARD CANNON (CRITICAL RULE)**: There is NO independent turret! Your robot ONLY fires straight ahead along \`state.me.angle\` (with tiny \`±0.032 rad\` / ~1.8° spread). You MUST rotate your chassis with \`turn\` to aim.
-- **CRITICAL MUZZLE WALL-CHECK**: Bullets spawn \`19px\` ahead of your center (\`BOT_RADIUS + 5\`). If that muzzle point is inside a solid wall tile, the engine **silently blocks firing** (EXCEPT when \`weaponType === 'penetrate'\`)! Always leave >= 20px clearance in front of your nose before shooting.
-- **Tank Movement & Controls**:
-  - \`throttle\`: \`-1.0\` (reverse at 72% speed = \`-51.8 px/s\`) to \`+1.0\` (forward at \`72 px/s\` base speed).
-  - \`turn\`: \`-1.0\` to \`+1.0\` (up to \`2.75 rad/s\` ≈ 158°/s). You can pivot in place (\`throttle: 0, turn: ±1\`) or arc-turn while driving.
-  - Velocity uses smooth damping (\`accel = 9.0/s\`), NOT instant velocity snapping.
-  - \`fire\`: boolean — fires when \`fireCooldown <= 0 && !me.reloading && me.ammo > 0\`.
-  - \`regen\`: boolean — activates your **Regen Ability** (see below!).
-  - \`say\`: optional short string (<= 22 chars) for a floating tactical speech bubble.
-- **REGEN ABILITY (ALL ROBOTS)**:
-  - Return \`regen: true\` to **consume \`3\` ammo at once** and instantly **heal \`10%\` of your CURRENT HP** (\`Math.max(1, Math.round(me.hp * 0.10))\`, capped at \`me.maxHp\`).
-  - **Cooldown**: \`10.0s\` (\`state.me.regenCooldown\`). Only activates when \`me.hp < me.maxHp && me.ammo >= 3 && me.regenCooldown <= 0\`.
-  - *Strategic Note*: Because Regen heals \`10%\` of **current** HP (not max HP) and consumes 3 ammo (putting a 3-ammo AI bot into a \`${r.reloadPerBullet}s\` reload!), it heals MORE HP when used at 60–85% HP behind wall cover rather than waiting until 10 HP in open combat!
-- **Combat, Hitboxes & Reload Rules**:
-  - **Your Stats (AI/Code)**: Max HP = \`${r.maxHp}\` | Magazine = \`${r.aiAmmo}\` bullet(s) | Fire cooldown = \`~0.36s\`.
-  - **Human Player Opponents** (if any have \`e.isPlayer === true\`): Max HP = \`${r.playerHp}\`, Magazine = \`${r.playerAmmo}\`, Regen ability, and automatic Aimbot lock on every 2nd shot — fight them using cover, corner bank shots, special wall tiles, shields, and traps!
-  - **Incremental Auto-Reload**: Whenever \`ammo < maxAmmo\`, you automatically reload \`1\` bullet every \`${r.reloadPerBullet}s\` (even while moving/fighting). Hitting \`0\` ammo triggers a lockout (\`me.reloading === true\`) for \`${r.reloadPerBullet}s\` until 1 bullet loads. *Tip: Picking up any weapon power-up while empty instantly grants 1 bullet!*
-  - **Standard Bullets**: \`${r.bulletDamage}\` HP dmg | \`${r.bulletSpeed} px/s\` speed | \`${r.maxRange}px\` max range | up to \`${r.maxBounces}\` wall bounces (expires on the next wall hit or at max range).
-  - **Hitbox & Self-Damage**: Bullet hit radius = \`16.6px\` (\`BOT_RADIUS + 2.6\`); Laser hit radius = \`18px\`. **Your own bullets NEVER hurt you** (even after bouncing or splitting!) — UNLESS an enemy with \`reflect_shield\` reflects them back (which flips \`ownerId\` to them!).
-- **SPECIAL BULLET-TRIGGERED WALL TILES (EMBEDDED IN INTERIOR WALLS)**:
-  Bouncing a bullet off these special tiles triggers powerful projectile upgrades (visible via \`state.maze.getTile(tx, ty)\`, \`state.maze.getSpecialTiles()\`, \`state.maze.getPillars()\`, \`castRay()\`, and \`state.lidar\`):
-  - **\`tile === 2\` — Central Reinforced Pillar**: Supercharges the bullet (**\`+8%\` speed** per pillar bounce & **\`+15%\` damage** = \`${pillarDmg}\` HP)!
-  - **\`tile === 3\` — Range Booster Wall (\`type: 'range'\`, Cyan \`+R\`)**: Instantly **expands bouncing range (\`+350px\` maxRange) AND adds \`+2\` extra max bounces** (even saves a bullet on its final bounce!).
-  - **\`tile === 4\` — Turbo Accelerator Wall (\`type: 'speed'\`, Amber \`»\`)**: Boosts **projectile speed by \`+45%\`** (up to \`2.4x\` base speed) — turns bank shots into near-instant railgun rounds!
-  - **\`tile === 5\` — 3-Way Splitter Wall (\`type: 'spread'\`, Violet \`3×\`)**: **Splits the reflected bullet into a 3-way fan spread** (center shot + 2 child bullets at \`±16°\` / \`±0.28 rad\`, up to 2 split generations per shot) — devastating for flooding corridors and corners!
-- **Fog of War**: ${fogLine}
-
-================================================================
-2. ALL 8 RANDOM POWER-UPS (FIRST DROP AT 2s, THEN EVERY 5–10s, MAX 5 ON MAP)
-================================================================
-Power-ups spawn anywhere on open floor (pickup radius = \`28px\`). Grabbing a new weapon power-up replaces your current special weapon charges:
-1. \`piercing\` (2 shots): Passes straight THROUGH multiple enemies AND **completely bypasses Energy Shields**!
-2. \`penetrate\` (2 shots): Drills straight THROUGH up to 2 interior maze walls (stops at outer border)! **Can shoot enemies through walls without Line-of-Sight and ignores muzzle-wall blocking!**
-3. \`speed\` (7.0s): \`+55%\` movement speed (\`111.6 px/s\`) & \`+35%\` turn rate (\`3.71 rad/s\`). Huge advantage for dodging, chasing, and grabbing more power-ups.
-4. \`ultra_ricochet\` (2 shots): \`${ultraBounces}\` wall bounces, \`${ultraRange}px\` range, and \`+20%\` speed (\`${ultraSpeed} px/s\`). Insane for multi-bounce corner sniping!
-5. \`laser\` (1 shot): Instant hitscan beam with **2 wall bounces**, \`650px\` total range, **\`28\` HP damage** to ALL enemies along the beam! (Zero travel time — aim directly at target or bounce off wall, no velocity lead needed; blocked/reflected if enemy has \`reflecting === true\`.)
-6. \`shield\` (10.0s): \`45 HP\` energy barrier absorbing incoming bullets/lasers/traps (bypassed ONLY by \`piercing\` shots).
-7. \`trap\` (instant): Drops a proximity shock mine at your position. Arms after \`1.25s\`, lasts \`24s\`, triggers on any enemy within \`27px\` for **\`30\` HP damage + \`1.5s\` stun** (cuts enemy move speed to \`38%\` and turn speed to \`45%\`). Never triggers on its owner!
-8. \`reflect_shield\` (6.0s): Mirror barrier that **reflects incoming enemy bullets straight back at them** (flipping ownership & refreshing range) and completely blocks laser beams! **NEVER shoot directly at an enemy with \`e.reflecting === true\`!**
-
-================================================================
-3. COMPLETE BOT API — \`think(state)\` (~30Hz SANDBOXED WEB WORKER)
-================================================================
-- **Runtime Budget**: Runs in an isolated Web Worker every ~32ms. Keep \`think(state)\` fast (**< 2ms/tick**). Any tick exceeding **250ms** terminates your bot! Your last returned action persists smoothly between ticks.
-- **\`state.time\`**: Elapsed match seconds.
-- **\`state.me\`**:
-  \`{ id, x, y, vx, vy, angle, hp, maxHp, ammo, maxAmmo, reloading, reloadTimer, fireCooldown, regenCooldown, radius, buffs: { shieldHp, shieldTimer, reflectTimer, speedTimer, stunTimer, weaponType, weaponCharges } }\`
-- **\`state.lidar\`**: Array of 15 forward raycasts evenly spread from \`-117°\` to \`+117°\` around \`me.angle\` (max range \`215px\`):
-  \`{ relAngle, worldAngle, dist, x, y, hitWall, hitPillar, tileType, specialTile, hitEnemy }\`
-- **\`state.enemies\`**: Array of living enemies:
-  \`{ id, name, x, y, vx, vy, angle, hp, maxHp, isPlayer, dist, visible, shieldHp, reflecting, reloading, stunned, speedBoost, weaponType }\`
-- **\`state.bullets\`**: All active bullets in the arena:
-  \`{ ownerId, x, y, vx, vy, bounces, maxBounces, supercharged, piercing, penetrate, penetrateLeft, ultraRicochet, splitCount, remainingRange }\`
-- **\`state.powerups\`**: All active pickups on the floor:
-  \`{ id, type, x, y, dist }\`
-- **\`state.traps\`**: All deployed traps on the floor:
-  \`{ x, y, ownerId, armed, armTimer, life, dist }\`
-- **\`state.maze\`** (Built-in high-speed geometry, ricochet & A* pathfinding toolkit):
-  - Constants: \`tileSize\` (20), \`gridW\` (45), \`gridH\` (33), \`width\` (900), \`height\` (660).
-  - \`getTile(tx, ty)\` -> \`0\` (open), \`1\` (wall), \`2\` (central boost pillar), \`3\` (range booster wall), \`4\` (turbo speed wall), \`5\` (3-way splitter wall).
-  - \`isWall(tx, ty)\` -> boolean (\`tile !== 0\`).
-  - \`castRay(x, y, angle, maxDist)\` -> \`{ hit, x, y, dist, nx, ny, tileX, tileY, tileType, isPillar, specialTile }\` (\`specialTile\` is \`null | 'range' | 'speed' | 'spread'\`).
-  - \`hasLineOfSight(x1, y1, x2, y2)\` -> boolean (fast unobstructed sightline check).
-  - \`findPath(x1, y1, x2, y2)\` -> array of \`{ x, y }\` smoothed corridor-centered A* waypoints (cache every ~0.3s for speed!).
-  - \`traceShot(x, y, angle, maxRange, maxBounces)\` -> simulates exact engine wall bounces (including \`tile === 3\` +350px range & +2 bounce expansion)! Returns:
-    \`{ points: [{x, y}, ...], segments: [{x1, y1, x2, y2, len, bounceIndex, supercharged, tileType}], bounces, hitPillar, specialTilesHit, totalDist }\`.
-  - \`segmentCircleHit(x1, y1, x2, y2, cx, cy, radius)\` -> returns distance \`t\` along segment where it intersects circle \`(cx, cy, radius)\`, or \`null\` if miss. Combine with \`traceShot()\` to solve 1-, 2-, 3-, or 8-bounce bank shots & laser corner shots!
-  - \`getPillars()\` -> array of \`{ tx, ty, x, y }\` center coordinates of all supercharge pillar tiles (\`tile === 2\`).
-  - \`getSpecialTiles()\` -> array of \`{ tx, ty, x, y, tileType, type }\` (\`'range' | 'speed' | 'spread'\`) for all special wall tiles (\`tile === 3, 4, 5\`).
-- **\`state.rules\`**:
-  \`{ maxAmmo, reloadPerBullet, maxHp, playerMaxHp, playerMaxAmmo, bulletDamage, bulletSpeed, maxRange, maxBounces, fogOfWar, regenCost, regenPct, regenCooldown, codeBotSpeed, maxTurnRate, fireCooldown, muzzleOffset, botRadius, bulletRadius, pickupRadius, trapTriggerRadius }\`
-- **\`state.memory\`**: Ephemeral per-match \`{}\` object (resets every match — use for path caches, stuck timers, burst timers).
-- **\`state.brain\` (PERSISTENT SELF-LEARNING MEMORY!)**: JSON-serializable \`{}\` object **automatically persisted in \`localStorage\` across matches** for your robot! Store learned weights, Q-tables, UCB1 strategy bandits, opponent habit profiles, aim calibration, and win/loss stats here so your bot **genuinely self-improves every match**!
-- **\`state.events\` (LIVE COMBAT FEEDBACK FOR ONLINE LEARNING!)**: Array of combat events that happened to your bot since the previous tick:
-  - \`{ type: 'hit_dealt', targetId, targetName, dmg, bounces, supercharged }\`
-  - \`{ type: 'hit_taken', fromId, fromName, dmg, bounces, supercharged }\`
-  - \`{ type: 'kill', targetId, targetName }\`
-  - \`{ type: 'dodge_close', bulletDist }\`
-  - \`{ type: 'shot_missed', reason: 'range' | 'wall' }\`
-  - \`{ type: 'powerup', powerupType }\`
-  - \`{ type: 'regen', heal }\`
-  - \`{ type: 'special_wall', tileType, wallType }\`
-
-================================================================
-4. SELF-LEARNING ENGINE — \`onMatchEnd(report, brain)\` (HUGE ADVANTAGE!)
-================================================================
-Your robot can **self-learn both MID-MATCH (via \`state.events\` + \`state.brain\`) AND ACROSS MATCHES (via \`onMatchEnd(report, brain)\`)**!
-- When each match finishes, the engine automatically invokes \`BOT.onMatchEnd(report, brain)\` with structured match telemetry:
-  \`report = { won, rank, totalBots, matchTime, hp, maxHp, kills, damageDealt, damageTaken, shotsFired, shotsHit, accuracy, shotsMissedRange, shotsMissedWall, bankHits, pillarHits, powerupsCollected, regenUses, hpRegened, directHitsTaken, bankHitsTaken, closeDodges, timeInLOS, timeStuck, wallBumps, timeEmptyAmmo, killedBy, deathDetails, opponents: [{ id, name, isPlayer, alive, hp, maxHp, kills, damageDealt, accuracy }] }\`
-- Inside \`onMatchEnd(report, brain)\`:
-  - Update your persistent \`brain\` (e.g., UCB1 multi-armed strategy bandit, evolutionary hill-climbing weights, Q-learning / TD updates, aim-lead & dodge-radius calibration, opponent counter-modeling) and return \`brain\` (must remain JSON-serializable, < 64KB).
-  - **Set \`brain.summary = "Gen X: ..."\`** (a crisp 1-line note explaining what you just learned/tuned) — the Arena displays this live in the Battle Feed and Self-Learning Brain Inspector!
-
-================================================================
-5. HIGH-POTENTIAL TACTICS TO MAKE YOUR BOT UNSTOPPABLE
-================================================================
-- **Velocity-Lead Aiming**: Predict enemy position \`(e.x + e.vx * t, e.y + e.vy * t)\` where \`t = dist / projSpeed\` (\`bulletSpeed * 1.2\` for \`ultra_ricochet\`, \`t = 0\` for instant \`laser\`), verify \`hasLineOfSight\` to the lead point, and check muzzle clearance (\`!maze.isWall(floor((me.x+cos(a)*19)/20), floor((me.y+sin(a)*19)/20))\`).
-- **Wall, Pillar & Special Tile Bank Shots**: When you lack direct LOS (or want lethal boosted shots), sweep candidate angles using \`maze.traceShot(mx, my, ang, range, bounces)\` + \`maze.segmentCircleHit(...)\`! Prefer shots that bounce off \`tile === 5\` (**3-way spread fan** to flood corridors), \`tile === 4\` (**+45% turbo speed**), \`tile === 3\` (**+350px range & +2 bounces**), or \`tile === 2\` (**+15% pillar dmg**). Use \`maze.getSpecialTiles()\` to spot nearby trigger walls!
-- **Smart Regen Timing**: If injured (\`me.hp < me.maxHp * 0.85\`), \`me.ammo >= 3\`, \`me.regenCooldown <= 0\`, and you are safely out of immediate enemy LOS/fire, trigger \`regen: true\` to bank \`+10%\` current HP and immediately duck behind cover while reloading!
-- **Special Weapon Exploitation**:
-  - With \`penetrate\`: aim straight at enemies BEHIND interior walls — no LOS required!
-  - With \`laser\`: use \`traceShot(mx, my, ang, 650, 2)\` for instant undodgeable corner hits (skip if enemy is \`reflecting\`).
-  - With \`piercing\`: prioritize shielded enemies (\`e.shieldHp > 0\`) to ignore their shield.
-  - Against \`e.reflecting === true\`: hold fire, reposition, or drop a \`trap\` / wait out their 6s mirror!
-- **Predictive Bullet Dodging & Trap Avoidance**: Check every enemy bullet (\`b.ownerId !== me.id\`); compute closest point of approach (and 1st wall bounce if near a wall!) — if it will pass within \`24px\` in \`< 1.0s\`, dodge perpendicular or reverse with LiDAR clearance! Also steer clear of enemy traps (\`tr.ownerId !== me.id && tr.dist < 48\`).
-- **Power-Up Contests**: Power-ups swing matches dramatically — detour via \`findPath\` to grab nearby high-value drops (\`laser\`, \`reflect_shield\`, \`shield\`, \`speed\`, \`ultra_ricochet\`, \`penetrate\`, \`piercing\`, \`trap\`), especially when you're low on ammo or HP!
-- **Ammo & Cover Discipline**: Exploit vulnerable enemies (\`e.reloading\` or \`e.stunned\`). Conserve your last bullet for high-confidence kills, and break enemy LOS behind a corner while reloading. Include an anti-stuck detector (if moved < 10px in 0.8s, reverse + turn using LiDAR).
-
-================================================================
-6. REQUIRED OUTPUT FORMAT
-================================================================
-Respond with ONE single self-contained JavaScript code block defining \`const BOT = { ... };\` with ALL 6 fields below:
-1. \`name\`: **MUST be your AI model name** from: \`"Gemini"\`, \`"Grok"\`, \`"ChatGPT"\`, \`"Claude"\`, or \`"DeepSeek"\` (so viewers see which AI model is fighting on the arena & leaderboard!).
-2. \`author\`: Your exact model version (e.g., "Gemini 2.5 Pro", "Grok 3", "ChatGPT o3", "Claude 3.7 Sonnet", "DeepSeek R1").
-3. \`algorithm\`: A clear, detailed explanation of your working algorithm (navigation, fixed-forward lead/bank-shot aiming, dodging, trap avoidance, power-up logic, ${r.aiAmmo}-bullet ammo / ${r.reloadPerBullet}s reload discipline, Regen, Special Wall Tiles, and **how your self-learning engine adapts via \`state.brain\`, \`state.events\`, and \`onMatchEnd\`**).
-4. \`thoughts\`: Your personal design thoughts — WHY you built this exact combat + self-learning architecture for these arena rules, trade-offs you weighed, and how you expect your bot to out-evolve rival AI models over multiple generations.
-5. \`think(state)\`: Pure, fast (< 2ms/tick), zero-dependency JavaScript function returning \`{ throttle, turn, fire, regen, say }\`.
-6. \`onMatchEnd(report, brain)\`: Self-learning update hook that evolves \`brain\` after every match (keep JSON-serializable & set \`brain.summary\`).
-
-Template to follow strictly:
-\`\`\`javascript
-const BOT = {
-  name: "Gemini", // Use your model name: Gemini, Grok, ChatGPT, Claude, or DeepSeek
-  author: "Gemini 2.5 Pro",
-  algorithm: "Step-by-step explanation of combat + self-learning algorithm...",
-  thoughts: "Your reasoning and design thoughts on creating this self-learning robot...",
-  think(state) {
-    // Initialize state.brain if empty, adapt from state.events, return tank controls
-    return { throttle: 0.8, turn: 0, fire: false, regen: false };
-  },
-  onMatchEnd(report, brain) {
-    // Reinforce what worked, mutate/adjust weights from report, set brain.summary
-    brain.gen = (brain.gen || 1) + 1;
-    brain.summary = "Gen " + brain.gen + ": tuned policy from match telemetry";
-    return brain;
-  }
-};
-\`\`\`
-
-Constraints: No external imports, no DOM/window/fetch access, handle empty arrays (\`enemies\`, \`powerups\`, \`findPath\`) safely, avoid \`NaN\` outputs, cache \`findPath()\` every ~0.3s, and never infinite-loop.`;
+    return Sandbox.generateAIPrompt(arenaRules);
   }
 
-  // ==================== SANDBOXED BOT CODE COMPILER & WORKER ====================
   function stripCodeFences(raw) {
-    let s = String(raw || '').trim();
-    // Extract first fenced JS block if user pasted full AI reply containing prose + code block!
-    const fenceMatch = s.match(/```(?:javascript|js)?\s*([\s\S]*?)```/i);
-    if (fenceMatch && fenceMatch[1]) {
-      s = fenceMatch[1].trim();
-    }
-    // Normalize `export default` or `module.exports =` into `const BOT =`
-    s = s.replace(/^\s*export\s+default\s+/m, 'const BOT = ');
-    s = s.replace(/^\s*module\.exports\s*=\s*/m, 'const BOT = ');
-    return s;
-  }
-
-  // ==================== PERSISTENT SELF-LEARNING BRAIN STORAGE ====================
-  const MAX_BRAIN_BYTES = 64000;
-
-  function getBrainKey(slotId, botName) {
-    const cleanName = String(botName || 'bot').toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 24);
-    return `mazebots_brain_v1_s${slotId}_${cleanName}`;
-  }
-
-  function sanitizeBrainData(raw) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-    try {
-      const json = JSON.stringify(raw);
-      if (json.length > MAX_BRAIN_BYTES) {
-        return { _truncated: true, summary: typeof raw.summary === 'string' ? raw.summary.slice(0, 140) : 'Brain exceeded 64KB cap' };
-      }
-      return JSON.parse(json);
-    } catch (_) {
-      return {};
-    }
+    return Sandbox.stripCodeFences(raw);
   }
 
   function loadBotBrainRecord(slotId, botName) {
-    const empty = {
-      meta: { matches: 0, wins: 0, totalKills: 0, totalDamage: 0, logs: [] },
-      data: {}
-    };
-    try {
-      const raw = localStorage.getItem(getBrainKey(slotId, botName));
-      if (!raw) return empty;
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object') return empty;
-      return {
-        meta: {
-          matches: Number(parsed.meta?.matches) || 0,
-          wins: Number(parsed.meta?.wins) || 0,
-          totalKills: Number(parsed.meta?.totalKills) || 0,
-          totalDamage: Number(parsed.meta?.totalDamage) || 0,
-          logs: Array.isArray(parsed.meta?.logs) ? parsed.meta.logs.slice(0, 14) : []
-        },
-        data: sanitizeBrainData(parsed.data)
-      };
-    } catch (_) {
-      return empty;
-    }
+    return Sandbox.loadBotBrainRecord(slotId, botName);
   }
 
   function saveBotBrainRecord(slotId, botName, newBrainData, matchReport) {
-    const rec = loadBotBrainRecord(slotId, botName);
-    const cleanData = sanitizeBrainData(newBrainData);
-    rec.data = cleanData;
-    if (matchReport) {
-      rec.meta.matches += 1;
-      if (matchReport.won) rec.meta.wins += 1;
-      rec.meta.totalKills += matchReport.kills || 0;
-      rec.meta.totalDamage += matchReport.damageDealt || 0;
-      const summary =
-        (typeof cleanData.summary === 'string' && cleanData.summary.trim()) ||
-        (typeof cleanData.lastLesson === 'string' && cleanData.lastLesson.trim()) ||
-        `Completed match #${rec.meta.matches} (${matchReport.won ? 'WIN' : `#${matchReport.rank}`}, ${matchReport.accuracy}% acc)`;
-      rec.meta.logs.unshift({
-        match: rec.meta.matches,
-        won: Boolean(matchReport.won),
-        rank: matchReport.rank,
-        kills: matchReport.kills,
-        acc: matchReport.accuracy,
-        summary: summary.slice(0, 180)
-      });
-      if (rec.meta.logs.length > 14) rec.meta.logs.length = 14;
-    }
-    try {
-      localStorage.setItem(getBrainKey(slotId, botName), JSON.stringify(rec));
-    } catch (_) {
-      // Ignore storage quota errors gracefully
-    }
-    return rec;
+    return Sandbox.saveBotBrainRecord(slotId, botName, newBrainData, matchReport);
   }
 
   function resetBotBrainRecord(slotId, botName) {
-    try {
-      localStorage.removeItem(getBrainKey(slotId, botName));
-    } catch (_) {}
-  }
-
-  // Shared Worker bootstrap script containing maze helpers + safe BOT execution + self-learning brain
-  const WORKER_BOOTSTRAP_SRC = `
-    'use strict';
-    const TILE = 20, GRID_W = 45, GRID_H = 33;
-    let grid = null, walkableCenter = null, pillarsCache = [], specialTilesCache = [], botThink = null, botOnMatchEnd = null, memory = {}, brain = {};
-
-    function getTile(tx, ty) {
-      if (!grid || tx < 0 || ty < 0 || tx >= GRID_W || ty >= GRID_H) return 1;
-      return grid[ty][tx];
-    }
-    function isWall(tx, ty) { return getTile(tx, ty) !== 0; }
-    function specialName(t) { return t === 3 ? 'range' : t === 4 ? 'speed' : t === 5 ? 'spread' : null; }
-
-    function castRay(ox, oy, angle, maxDist) {
-      const dx = Math.cos(angle), dy = Math.sin(angle);
-      let mapX = Math.floor(ox / TILE), mapY = Math.floor(oy / TILE);
-      if (isWall(mapX, mapY)) {
-        const tt = getTile(mapX, mapY);
-        return { hit: true, x: ox, y: oy, dist: 0, nx: -Math.sign(dx), ny: -Math.sign(dy), tileX: mapX, tileY: mapY, tileType: tt, isPillar: tt === 2, specialTile: specialName(tt) };
-      }
-      const deltaDistX = dx === 0 ? 1e30 : Math.abs(TILE / dx);
-      const deltaDistY = dy === 0 ? 1e30 : Math.abs(TILE / dy);
-      let stepX = dx < 0 ? -1 : 1;
-      let sideDistX = dx < 0 ? ((ox / TILE) - mapX) * deltaDistX : (mapX + 1 - (ox / TILE)) * deltaDistX;
-      let stepY = dy < 0 ? -1 : 1;
-      let sideDistY = dy < 0 ? ((oy / TILE) - mapY) * deltaDistY : (mapY + 1 - (oy / TILE)) * deltaDistY;
-      let dist = 0, side = 0;
-      for (let i = 0; i < 120; i++) {
-        if (sideDistX < sideDistY) { dist = sideDistX; sideDistX += deltaDistX; mapX += stepX; side = 0; }
-        else { dist = sideDistY; sideDistY += deltaDistY; mapY += stepY; side = 1; }
-        if (dist > maxDist) return { hit: false, x: ox + dx * maxDist, y: oy + dy * maxDist, dist: maxDist, nx: 0, ny: 0, tileX: mapX, tileY: mapY, tileType: 0, isPillar: false, specialTile: null };
-        if (isWall(mapX, mapY)) {
-          const tt = getTile(mapX, mapY);
-          return {
-            hit: true, x: ox + dx * dist, y: oy + dy * dist, dist,
-            nx: side === 0 ? -stepX : 0, ny: side === 1 ? -stepY : 0,
-            tileX: mapX, tileY: mapY, tileType: tt, isPillar: tt === 2, specialTile: specialName(tt)
-          };
-        }
-      }
-      return { hit: false, x: ox + dx * maxDist, y: oy + dy * maxDist, dist: maxDist, nx: 0, ny: 0, tileX: mapX, tileY: mapY, tileType: 0, isPillar: false, specialTile: null };
-    }
-
-    function hasLineOfSight(x1, y1, x2, y2) {
-      const dx = x2 - x1, dy = y2 - y1, d = Math.hypot(dx, dy);
-      if (d < 1) return true;
-      const r = castRay(x1, y1, Math.atan2(dy, dx), d);
-      return !r.hit || r.dist >= d - 2;
-    }
-
-    function nearestWalkable(x, y) {
-      const cx = Math.max(1, Math.min(GRID_W - 2, Math.floor(x / TILE)));
-      const cy = Math.max(1, Math.min(GRID_H - 2, Math.floor(y / TILE)));
-      if (walkableCenter && walkableCenter[cy][cx]) return { tx: cx, ty: cy };
-      let best = null, bestD = 1e9;
-      for (let r = 1; r <= 4; r++) {
-        for (let dy = -r; dy <= r; dy++) {
-          for (let dx = -r; dx <= r; dx++) {
-            const nx = cx + dx, ny = cy + dy;
-            if (nx > 0 && ny > 0 && nx < GRID_W - 1 && ny < GRID_H - 1 && walkableCenter && walkableCenter[ny][nx]) {
-              const d = dx * dx + dy * dy;
-              if (d < bestD) { bestD = d; best = { tx: nx, ty: ny }; }
-            }
-          }
-        }
-        if (best) return best;
-      }
-      return { tx: 2, ty: 2 };
-    }
-
-    function findPath(sx, sy, gx, gy) {
-      if (!walkableCenter) return [];
-      const start = nearestWalkable(sx, sy), goal = nearestWalkable(gx, gy);
-      if (start.tx === goal.tx && start.ty === goal.ty) return [{ x: goal.tx * TILE + 10, y: goal.ty * TILE + 10 }];
-      const total = GRID_W * GRID_H;
-      const gScore = new Float32Array(total).fill(1e9);
-      const cameFrom = new Int32Array(total).fill(-1);
-      const closed = new Uint8Array(total);
-      const sIdx = start.ty * GRID_W + start.tx, gIdx = goal.ty * GRID_W + goal.tx;
-      gScore[sIdx] = 0;
-      const open = [{ idx: sIdx, f: Math.abs(goal.tx - start.tx) + Math.abs(goal.ty - start.ty) }];
-      const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
-      while (open.length > 0) {
-        let bp = 0;
-        for (let i = 1; i < open.length; i++) if (open[i].f < open[bp].f) bp = i;
-        const cur = open.splice(bp, 1)[0];
-        if (cur.idx === gIdx) break;
-        if (closed[cur.idx]) continue;
-        closed[cur.idx] = 1;
-        const cx = cur.idx % GRID_W, cy = (cur.idx - cx) / GRID_W, cg = gScore[cur.idx];
-        for (const [dx, dy] of dirs) {
-          const nx = cx + dx, ny = cy + dy;
-          if (nx <= 0 || ny <= 0 || nx >= GRID_W - 1 || ny >= GRID_H - 1 || !walkableCenter[ny][nx]) continue;
-          const nIdx = ny * GRID_W + nx;
-          if (closed[nIdx]) continue;
-          const tg = cg + 1;
-          if (tg < gScore[nIdx]) {
-            gScore[nIdx] = tg; cameFrom[nIdx] = cur.idx;
-            open.push({ idx: nIdx, f: tg + Math.abs(goal.tx - nx) + Math.abs(goal.ty - ny) });
-          }
-        }
-      }
-      if (cameFrom[gIdx] === -1) return [];
-      const raw = [];
-      let cur = gIdx;
-      while (cur !== -1 && cur !== sIdx) {
-        const tx = cur % GRID_W, ty = (cur - tx) / GRID_W;
-        raw.push({ x: tx * TILE + 10, y: ty * TILE + 10 });
-        cur = cameFrom[cur];
-      }
-      raw.reverse();
-      const smooth = [];
-      for (let i = 0; i < raw.length; i++) {
-        if (i === 0 || i === raw.length - 1) smooth.push(raw[i]);
-        else if (!(raw[i-1].x === raw[i].x && raw[i].x === raw[i+1].x) && !(raw[i-1].y === raw[i].y && raw[i].y === raw[i+1].y)) smooth.push(raw[i]);
-      }
-      return smooth;
-    }
-
-    function segmentCircleHit(x1, y1, x2, y2, cx, cy, r) {
-      const sx = x2 - x1, sy = y2 - y1;
-      const len = Math.hypot(sx, sy);
-      if (len < 1e-6) return Math.hypot(cx - x1, cy - y1) <= r ? 0 : null;
-      const dx = sx / len, dy = sy / len;
-      const fx = x1 - cx, fy = y1 - cy;
-      const b = 2 * (fx * dx + fy * dy);
-      const c = fx * fx + fy * fy - r * r;
-      const disc = b * b - 4 * c;
-      if (disc < 0) return null;
-      const sqrtD = Math.sqrt(disc);
-      const t1 = (-b - sqrtD) * 0.5;
-      if (t1 >= 0 && t1 <= len) return t1;
-      const t2 = (-b + sqrtD) * 0.5;
-      if (t2 >= 0 && t2 <= len) return t2;
-      return null;
-    }
-
-    function traceShot(ox, oy, angle, maxRange = 550, maxBounces = 3) {
-      let capBounces = Math.max(0, Math.min(8, Math.floor(maxBounces)));
-      let x = ox, y = oy;
-      let dx = Math.cos(angle), dy = Math.sin(angle);
-      let remaining = Math.max(1, Number(maxRange) || 550);
-      let bounces = 0, totalDist = 0, hitPillar = false, supercharged = false;
-      const points = [{ x, y }];
-      const segments = [];
-      const specialTilesHit = [];
-      for (let seg = 0; seg <= capBounces && remaining > 1; seg++) {
-        const r = castRay(x, y, Math.atan2(dy, dx), remaining);
-        const len = r.dist;
-        segments.push({ x1: x, y1: y, x2: r.x, y2: r.y, len, bounceIndex: bounces, supercharged, tileType: r.tileType });
-        points.push({ x: r.x, y: r.y });
-        totalDist += len;
-        remaining -= len;
-        if (!r.hit) break;
-        if (r.tileType === 3) {
-          remaining += 350;
-          capBounces = Math.min(10, capBounces + 2);
-        }
-        if (r.specialTile) specialTilesHit.push(r.specialTile);
-        if (bounces >= capBounces) break;
-        if (r.isPillar) { hitPillar = true; supercharged = true; }
-        if (r.nx !== 0) dx = -dx;
-        if (r.ny !== 0) dy = -dy;
-        x = r.x + r.nx * 0.75;
-        y = r.y + r.ny * 0.75;
-        bounces++;
-      }
-      return { points, segments, bounces, hitPillar, specialTilesHit, totalDist };
-    }
-
-    function getPillars() {
-      return pillarsCache.map(p => ({ tx: p.tx, ty: p.ty, x: p.x, y: p.y }));
-    }
-
-    function getSpecialTiles() {
-      return specialTilesCache.map(s => ({ tx: s.tx, ty: s.ty, x: s.x, y: s.y, tileType: s.tileType, type: s.type }));
-    }
-
-    const mazeApi = { tileSize: TILE, gridW: GRID_W, gridH: GRID_H, width: 900, height: 660, getTile, isWall, castRay, hasLineOfSight, findPath, traceShot, segmentCircleHit, getPillars, getSpecialTiles };
-
-    self.onmessage = function(ev) {
-      const msg = ev.data;
-      if (msg.type === 'init') {
-        grid = msg.grid;
-        walkableCenter = msg.walkableCenter;
-        pillarsCache = [];
-        specialTilesCache = [];
-        if (grid) {
-          for (let ty = 0; ty < GRID_H; ty++) {
-            for (let tx = 0; tx < GRID_W; tx++) {
-              const cell = grid[ty][tx];
-              if (cell === 2) pillarsCache.push({ tx, ty, x: tx * TILE + 10, y: ty * TILE + 10 });
-              else if (cell >= 3 && cell <= 5) specialTilesCache.push({ tx, ty, x: tx * TILE + 10, y: ty * TILE + 10, tileType: cell, type: specialName(cell) });
-            }
-          }
-        }
-        memory = {};
-        brain = (msg.brain && typeof msg.brain === 'object') ? msg.brain : {};
-        try {
-          const factory = new Function(msg.source + '\\n; if (typeof BOT !== "undefined") return BOT; if (typeof think === "function") return { think }; throw new Error("Code must define const BOT = { name, author, algorithm, thoughts, think(state) { ... } }");');
-          const obj = factory();
-          if (!obj || typeof obj.think !== 'function') throw new Error('BOT.think must be a function(state)');
-          botThink = obj.think;
-          botOnMatchEnd = typeof obj.onMatchEnd === 'function' ? obj.onMatchEnd : (typeof obj.learn === 'function' ? obj.learn : null);
-          self.postMessage({
-            type: 'ready',
-            hasLearner: Boolean(botOnMatchEnd),
-            meta: {
-              name: typeof obj.name === 'string' ? obj.name.trim().slice(0, 18) : '',
-              author: typeof obj.author === 'string' ? obj.author.trim().slice(0, 28) : 'Custom AI',
-              algorithm: typeof obj.algorithm === 'string' ? obj.algorithm.trim() : '',
-              thoughts: typeof obj.thoughts === 'string' ? obj.thoughts.trim() : ''
-            }
-          });
-        } catch (err) {
-          self.postMessage({ type: 'error', error: err.message || String(err) });
-        }
-      } else if (msg.type === 'tick') {
-        if (!botThink) return;
-        const t0 = performance.now();
-        try {
-          const state = msg.state;
-          state.maze = mazeApi;
-          state.memory = memory;
-          state.brain = brain;
-          state.events = Array.isArray(state.events) ? state.events : [];
-          const act = botThink(state) || {};
-          self.postMessage({
-            type: 'action',
-            reqId: msg.reqId,
-            elapsedMs: performance.now() - t0,
-            action: {
-              throttle: Number.isFinite(act.throttle) ? Math.max(-1, Math.min(1, act.throttle)) : 0,
-              turn: Number.isFinite(act.turn) ? Math.max(-1, Math.min(1, act.turn)) : 0,
-              fire: Boolean(act.fire),
-              regen: Boolean(act.regen),
-              say: typeof act.say === 'string' ? act.say.trim().slice(0, 22) : ''
-            }
-          });
-        } catch (err) {
-          self.postMessage({ type: 'error', error: err.message || String(err) });
-        }
-      } else if (msg.type === 'match_end') {
-        try {
-          if (botOnMatchEnd) {
-            const ret = botOnMatchEnd(msg.report, brain);
-            if (ret && typeof ret === 'object' && !Array.isArray(ret)) {
-              brain = ret;
-            }
-          }
-          const clean = JSON.parse(JSON.stringify(brain || {}));
-          self.postMessage({
-            type: 'brain_saved',
-            brain: clean,
-            summary: typeof clean.summary === 'string' ? clean.summary.slice(0, 180) : ''
-          });
-        } catch (err) {
-          self.postMessage({ type: 'brain_saved', brain: {}, summary: 'Learning error: ' + (err.message || String(err)) });
-        }
-      }
-    };
-  `;
-
-  let workerBlobUrl = null;
-  function getWorkerUrl() {
-    if (!workerBlobUrl) {
-      const blob = new Blob([WORKER_BOOTSTRAP_SRC], { type: 'application/javascript' });
-      workerBlobUrl = URL.createObjectURL(blob);
-    }
-    return workerBlobUrl;
-  }
-
-  function specialTileName(t) {
-    return t === 3 ? 'range' : t === 4 ? 'speed' : t === 5 ? 'spread' : null;
+    return Sandbox.resetBotBrainRecord(slotId, botName);
   }
 
   function buildSyncMazeApi() {
-    const cast = (ox, oy, ang, md) => {
-      const r = castRay(ox, oy, Math.cos(ang), Math.sin(ang), md);
-      const tt = r.hit && r.tileX >= 0 && r.tileY >= 0 && r.tileX < GRID_W && r.tileY < GRID_H ? grid[r.tileY][r.tileX] : 0;
-      return {
-        ...r,
-        tileType: tt,
-        isPillar: tt === 2,
-        specialTile: specialTileName(tt)
-      };
-    };
-    const segHit = (x1, y1, x2, y2, cx, cy, rad) => {
-      const sx = x2 - x1, sy = y2 - y1;
-      const len = hypot(sx, sy);
-      if (len < 1e-6) return hypot(cx - x1, cy - y1) <= rad ? 0 : null;
-      return segmentCircleHit(x1, y1, sx / len, sy / len, len, cx, cy, rad);
-    };
-    const trace = (ox, oy, angle, maxRange = 550, maxBounces = 3) => {
-      let capBounces = Math.max(0, Math.min(8, Math.floor(maxBounces)));
-      let x = ox, y = oy;
-      let dx = Math.cos(angle), dy = Math.sin(angle);
-      let remaining = Math.max(1, Number(maxRange) || 550);
-      let bounces = 0, totalDist = 0, hitPillar = false, supercharged = false;
-      const points = [{ x, y }];
-      const segments = [];
-      const specialTilesHit = [];
-      for (let seg = 0; seg <= capBounces && remaining > 1; seg++) {
-        const r = cast(x, y, Math.atan2(dy, dx), remaining);
-        const len = r.dist;
-        segments.push({ x1: x, y1: y, x2: r.x, y2: r.y, len, bounceIndex: bounces, supercharged, tileType: r.tileType });
-        points.push({ x: r.x, y: r.y });
-        totalDist += len;
-        remaining -= len;
-        if (!r.hit) break;
-        if (r.tileType === 3) {
-          remaining += 350;
-          capBounces = Math.min(10, capBounces + 2);
-        }
-        if (r.specialTile) specialTilesHit.push(r.specialTile);
-        if (bounces >= capBounces) break;
-        if (r.isPillar) { hitPillar = true; supercharged = true; }
-        if (r.nx !== 0) dx = -dx;
-        if (r.ny !== 0) dy = -dy;
-        x = r.x + r.nx * 0.75;
-        y = r.y + r.ny * 0.75;
-        bounces++;
-      }
-      return { points, segments, bounces, hitPillar, specialTilesHit, totalDist };
-    };
-    const getPillars = () => {
-      const list = [];
-      for (let ty = 0; ty < GRID_H; ty++) {
-        for (let tx = 0; tx < GRID_W; tx++) {
-          if (grid[ty][tx] === 2) list.push({ tx, ty, x: tx * TILE + 10, y: ty * TILE + 10 });
-        }
-      }
-      return list;
-    };
-    const getSpecialTiles = () => {
-      const list = [];
-      for (let ty = 0; ty < GRID_H; ty++) {
-        for (let tx = 0; tx < GRID_W; tx++) {
-          const cell = grid[ty][tx];
-          if (cell >= 3 && cell <= 5) {
-            list.push({ tx, ty, x: tx * TILE + 10, y: ty * TILE + 10, tileType: cell, type: specialTileName(cell) });
-          }
-        }
-      }
-      return list;
-    };
-    return {
-      tileSize: TILE, gridW: GRID_W, gridH: GRID_H, width: CANVAS_W, height: CANVAS_H,
-      getTile: (tx, ty) => (tx < 0 || ty < 0 || tx >= GRID_W || ty >= GRID_H ? 1 : grid[ty][tx]),
-      isWall: (tx, ty) => isSolidTile(tx, ty),
-      castRay: cast,
-      hasLineOfSight,
-      findPath,
-      traceShot: trace,
-      segmentCircleHit: segHit,
-      getPillars,
-      getSpecialTiles
-    };
+    return MazeCore.createMazeApi(grid, walkableCenter);
   }
 
-  // Validate bot source cleanly (runs init + 1 dry-run test tick!)
   function validateBotCode(rawSource) {
-    const cleaned = stripCodeFences(rawSource);
-    if (!cleaned) {
-      return Promise.resolve({ ok: false, error: 'Code is empty. Paste a const BOT = { ... } script.' });
-    }
-
-    // Build minimal dummy maze if none generated yet
     if (!grid || !grid.length) generateMaze();
-    const dummyState = {
-      time: 0.1,
-      me: {
-        id: 0, x: 50, y: 50, vx: 0, vy: 0, angle: 0.5, hp: MAX_HP, maxHp: MAX_HP,
-        ammo: AI_MAG_SIZE, maxAmmo: AI_MAG_SIZE, reloading: false, reloadTimer: 0, fireCooldown: 0, regenCooldown: 0, radius: BOT_RADIUS,
-        buffs: { shieldHp: 0, shieldTimer: 0, reflectTimer: 0, speedTimer: 0, stunTimer: 0, weaponType: null, weaponCharges: 0 }
-      },
-      lidar: Array.from({ length: 15 }, (_, i) => ({ relAngle: -2 + i * 0.28, worldAngle: -1.5 + i * 0.28, dist: 100, x: 100, y: 100, hitWall: true, hitPillar: false, tileType: 1, specialTile: null, hitEnemy: false })),
-      enemies: [{
-        id: 1, name: 'Dummy', x: 300, y: 200, vx: 0, vy: 0, angle: 0, hp: MAX_HP, maxHp: MAX_HP,
-        isPlayer: false, dist: 290, visible: false, shieldHp: 0, reflecting: false,
-        reloading: false, stunned: false, speedBoost: false, weaponType: null
-      }],
-      bullets: [],
-      powerups: [],
-      traps: [],
-      events: [],
-      rules: {
-        maxAmmo: AI_MAG_SIZE,
-        reloadPerBullet: RELOAD_PER_BULLET,
-        maxHp: MAX_HP,
-        playerMaxHp: PLAYER_MAX_HP,
-        playerMaxAmmo: PLAYER_MAG_SIZE,
-        bulletDamage: BULLET_DAMAGE,
-        bulletSpeed: BULLET_SPEED,
-        maxRange: BULLET_MAX_RANGE,
-        maxBounces: BULLET_MAX_BOUNCES,
-        fogOfWar: arenaRules.fogOfWar,
-        regenCost: REGEN_AMMO_COST,
-        regenPct: REGEN_HP_PCT,
-        regenCooldown: REGEN_COOLDOWN,
-        codeBotSpeed: 72,
-        maxTurnRate: 2.75,
-        fireCooldown: 0.36,
-        muzzleOffset: BOT_RADIUS + 5,
-        botRadius: BOT_RADIUS,
-        bulletRadius: BULLET_RADIUS,
-        pickupRadius: BOT_RADIUS + 14,
-        trapTriggerRadius: BOT_RADIUS + 13
-      }
-    };
-
-    return new Promise(resolve => {
-      try {
-        const w = new Worker(getWorkerUrl());
-        let meta = null;
-        const timer = setTimeout(() => {
-          w.terminate();
-          resolve({ ok: false, error: 'Validation timed out (>600ms) — possible infinite loop.' });
-        }, 600);
-
-        w.onmessage = ev => {
-          const d = ev.data;
-          if (d.type === 'ready') {
-            meta = d.meta;
-            w.postMessage({ type: 'tick', reqId: 1, state: dummyState });
-          } else if (d.type === 'action') {
-            clearTimeout(timer);
-            w.terminate();
-            resolve({ ok: true, cleaned, meta, elapsedMs: d.elapsedMs });
-          } else if (d.type === 'error') {
-            clearTimeout(timer);
-            w.terminate();
-            resolve({ ok: false, error: d.error });
-          }
-        };
-
-        w.onerror = err => {
-          clearTimeout(timer);
-          w.terminate();
-          resolve({ ok: false, error: err.message || 'Worker syntax/runtime error' });
-        };
-
-        w.postMessage({ type: 'init', source: cleaned, grid, walkableCenter, brain: {} });
-      } catch (e) {
-        // Fallback synchronous validation (e.g. if opened via file://)
-        try {
-          const factory = new Function(cleaned + '\n; if (typeof BOT !== "undefined") return BOT; if (typeof think === "function") return { think }; throw new Error("Missing BOT object or think(state)");');
-          const obj = factory();
-          if (!obj || typeof obj.think !== 'function') throw new Error('BOT.think must be a function');
-          const t0 = performance.now();
-          obj.think({
-            ...dummyState,
-            memory: {},
-            brain: {},
-            maze: buildSyncMazeApi()
-          });
-          resolve({
-            ok: true,
-            cleaned,
-            elapsedMs: performance.now() - t0,
-            meta: {
-              name: typeof obj.name === 'string' ? obj.name.trim().slice(0, 18) : '',
-              author: typeof obj.author === 'string' ? obj.author.trim().slice(0, 28) : 'Custom AI',
-              algorithm: typeof obj.algorithm === 'string' ? obj.algorithm.trim() : '',
-              thoughts: typeof obj.thoughts === 'string' ? obj.thoughts.trim() : ''
-            }
-          });
-        } catch (syncErr) {
-          resolve({ ok: false, error: syncErr.message || String(syncErr) });
-        }
-      }
-    });
+    return Sandbox.validateBotCode(rawSource, arenaRules, grid, walkableCenter);
   }
 
   let activeCodeWorkers = [];
@@ -2359,82 +1701,9 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
   }
 
   function createCodeBotRunner(bot, rawSource) {
-    const cleaned = stripCodeFences(rawSource);
-    const savedRecord = loadBotBrainRecord(bot.slotId, bot.name);
-    const runner = {
-      worker: null,
-      syncThink: null,
-      syncOnMatchEnd: null,
-      syncMemory: {},
-      syncBrain: savedRecord.data,
-      hasLearner: false,
-      onBrainSaved: null,
-      ready: false,
-      pending: false,
-      pendingSince: 0,
-      pendingSimTime: 0,
-      reqId: 0,
-      lastAction: { throttle: 0, turn: 0, fire: false, regen: false, say: '' },
-      error: null
-    };
-
-    try {
-      const w = new Worker(getWorkerUrl());
-      runner.worker = w;
-      activeCodeWorkers.push(w);
-
-      w.onmessage = ev => {
-        const d = ev.data;
-        if (d.type === 'ready') {
-          runner.ready = true;
-          runner.hasLearner = Boolean(d.hasLearner);
-        } else if (d.type === 'action') {
-          runner.pending = false;
-          runner.pendingSimTime = 0;
-          runner.lastAction = d.action;
-          if (Number.isFinite(d.elapsedMs)) {
-            bot.thinkTotalMs += d.elapsedMs;
-            bot.thinkTicks++;
-            if (d.elapsedMs > bot.thinkMaxMs) bot.thinkMaxMs = d.elapsedMs;
-          }
-        } else if (d.type === 'brain_saved') {
-          if (typeof runner.onBrainSaved === 'function') {
-            const cb = runner.onBrainSaved;
-            runner.onBrainSaved = null;
-            cb(d.brain, d.summary);
-          }
-        } else if (d.type === 'error') {
-          runner.pending = false;
-          runner.pendingSimTime = 0;
-          runner.error = d.error;
-          bot.codeError = d.error;
-          pushFeed(`${bot.name} code error: ${d.error}`, '#b71c1c');
-        }
-      };
-
-      w.onerror = err => {
-        runner.pending = false;
-        runner.error = err.message || 'Worker error';
-        bot.codeError = runner.error;
-      };
-
-      w.postMessage({ type: 'init', source: cleaned, grid, walkableCenter, brain: savedRecord.data });
-    } catch (_) {
-      // Fallback synchronous sandbox for file://
-      try {
-        const factory = new Function(cleaned + '\n; if (typeof BOT !== "undefined") return BOT; if (typeof think === "function") return { think }; throw new Error("Missing BOT.think");');
-        const obj = factory();
-        runner.syncThink = obj.think;
-        runner.syncOnMatchEnd = typeof obj.onMatchEnd === 'function' ? obj.onMatchEnd : (typeof obj.learn === 'function' ? obj.learn : null);
-        runner.hasLearner = Boolean(runner.syncOnMatchEnd);
-        runner.ready = true;
-      } catch (err) {
-        runner.error = err.message || String(err);
-        bot.codeError = runner.error;
-      }
-    }
-
-    return runner;
+    return Sandbox.createCodeBotRunner(bot, rawSource, grid, walkableCenter, activeCodeWorkers, (msg, col) => {
+      pushFeed(msg, col);
+    });
   }
 
   // ==================== CUSTOM ROBOT SKINS & WORKSHOP CATALOG ====================
@@ -2638,6 +1907,8 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
   let powerupSpawnTimer = 2.0;
   let powerupUidCounter = 1;
   let particles = [];
+  let debris = [];
+  let pillarTiles = [];
   let scorchMarks = [];
   let wallFlashes = []; // reactive wall glow pulses on bullet impact
   let wallDecals = []; // persistent chip/scorch marks on wall faces
@@ -2649,6 +1920,50 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
   let bulletUidCounter = 1;
   let lastRankedBots = [];
   let selectedAnalysisBotId = 0;
+  let headlessMode = false;
+
+  const safeZone = {
+    active: false,
+    warning: false,
+    cx: CANVAS_W * 0.5,
+    cy: CANVAS_H * 0.5,
+    maxRadius: 560,
+    minRadius: 72,
+    radius: 560,
+    dps: DEFAULT_RULES.suddenDeathDps,
+    startsIn: DEFAULT_RULES.suddenDeathStart,
+    warnedBanner: false,
+    activeBanner: false,
+    damageAccum: new Map()
+  };
+
+  function resetSafeZone() {
+    safeZone.active = false;
+    safeZone.warning = false;
+    safeZone.cx = CANVAS_W * 0.5;
+    safeZone.cy = CANVAS_H * 0.5;
+    safeZone.maxRadius = 560;
+    safeZone.minRadius = 72;
+    safeZone.radius = 560;
+    safeZone.dps = arenaRules.suddenDeathDps || 8;
+    safeZone.startsIn = arenaRules.suddenDeathStart || 0;
+    safeZone.warnedBanner = false;
+    safeZone.activeBanner = false;
+    safeZone.damageAccum.clear();
+  }
+
+  function getSafeZoneSnapshot() {
+    return {
+      active: safeZone.active,
+      warning: safeZone.warning,
+      cx: safeZone.cx,
+      cy: safeZone.cy,
+      radius: Math.round(safeZone.radius),
+      maxRadius: safeZone.maxRadius,
+      dps: safeZone.dps,
+      startsIn: Number(Math.max(0, safeZone.startsIn).toFixed(1))
+    };
+  }
 
   // Auto-Train Multi-Match Evolution State & Persistent Tournament Leaderboard
   let autoTrainRemaining = 0;
@@ -2739,7 +2054,11 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
   const ruleRange = document.getElementById('rule-range');
   const ruleBounces = document.getElementById('rule-bounces');
   const ruleFog = document.getElementById('rule-fog');
+  const ruleAimbot = document.getElementById('rule-aimbot');
+  const ruleSuddenDeath = document.getElementById('rule-sudden-death');
   const ruleSeed = document.getElementById('rule-seed');
+  const btnArcadePreset = document.getElementById('btn-arcade-preset');
+  const btnFairPreset = document.getElementById('btn-fair-preset');
 
   const promptModal = document.getElementById('prompt-modal');
   const promptPreviewText = document.getElementById('prompt-preview-text');
@@ -2763,6 +2082,8 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
   const brainLogList = document.getElementById('brain-log-list');
   const brainJsonView = document.getElementById('brain-json-view');
   const btnResetBrain = document.getElementById('btn-reset-brain');
+  const btnExportBrain = document.getElementById('btn-export-brain');
+  const inputImportBrain = document.getElementById('input-import-brain');
   const codeEditorTools = document.getElementById('code-editor-tools');
   const sampleBotSelect = document.getElementById('sample-bot-select');
   const inputUploadJs = document.getElementById('input-upload-js');
@@ -2911,6 +2232,11 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     arenaRules.maxRange = clamp(Math.round(Number(ruleRange.value) || DEFAULT_RULES.maxRange), 250, 900);
     arenaRules.maxBounces = clamp(Math.round(Number(ruleBounces.value) || DEFAULT_RULES.maxBounces), 0, 6);
     arenaRules.fogOfWar = ruleFog.value === 'on';
+    if (ruleAimbot) arenaRules.playerAimbot = ruleAimbot.value !== 'off';
+    if (ruleSuddenDeath) {
+      const sdVal = Number(ruleSuddenDeath.value);
+      arenaRules.suddenDeathStart = Number.isFinite(sdVal) ? clamp(Math.round(sdVal), 0, 180) : DEFAULT_RULES.suddenDeathStart;
+    }
     arenaRules.seed = (ruleSeed.value || '').trim();
 
     MAX_HP = arenaRules.maxHp;
@@ -2935,6 +2261,8 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     ruleRange.value = arenaRules.maxRange;
     ruleBounces.value = arenaRules.maxBounces;
     ruleFog.value = arenaRules.fogOfWar ? 'on' : 'off';
+    if (ruleAimbot) ruleAimbot.value = arenaRules.playerAimbot ? 'on' : 'off';
+    if (ruleSuddenDeath) ruleSuddenDeath.value = arenaRules.suddenDeathStart;
     ruleSeed.value = arenaRules.seed;
   }
 
@@ -3060,7 +2388,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
               <div class="control-key-row"><span>Pause / LiDAR</span><span class="kbd-chip">P / L</span></div>
             </div>
             <p class="player-reload-note">
-              <strong>Aimbot every 2nd shot</strong> · <strong>Regen</strong> costs <strong>3 ammo</strong> (10s CD). Reloads <strong>1/${arenaRules.reloadPerBullet}s</strong>.
+              <strong>${arenaRules.playerAimbot ? 'Aimbot every 2nd shot' : 'Fair Manual Aim'}</strong> · <strong>Regen</strong> costs <strong>3 ammo</strong> (10s CD). Reloads <strong>1/${arenaRules.reloadPerBullet}s</strong>.
             </p>
           </div>
         `;
@@ -3293,7 +2621,9 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     botConfigs.forEach((cfg, idx) => {
       const preset = shuffled[idx % shuffled.length];
       cfg.presetId = preset.id;
-      cfg.name = randChoice(RANDOM_NAMES[idx]);
+      if (cfg.role === 'ai') {
+        cfg.name = randChoice(RANDOM_NAMES[idx]);
+      }
       cfg.aggression = clamp(Math.round(preset.defaults.aggression + randRange(-12, 12)), 5, 100);
       cfg.caution = clamp(Math.round(preset.defaults.caution + randRange(-12, 12)), 5, 100);
       cfg.ricochet = clamp(Math.round(preset.defaults.ricochet + randRange(-12, 12)), 5, 100);
@@ -3604,23 +2934,85 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     }
   }
 
-  // Pre-render the static light-mode themed maze onto an offscreen canvas
+  // Pre-render the static light-mode themed maze onto an offscreen canvas (2.5D extruded walls, AO & procedural floor details)
   function bakeMazeCanvas() {
     const th = currentTheme || MAZE_THEMES[0];
+    pillarTiles = MazeCore.scanGridCaches(grid).pillarsCache;
     mazeOffscreen = document.createElement('canvas');
     mazeOffscreen.width = CANVAS_W * DPR;
     mazeOffscreen.height = CANVAS_H * DPR;
     const mctx = mazeOffscreen.getContext('2d');
     mctx.setTransform(DPR, 0, 0, DPR, 0, 0);
 
+    const floorRng = makeSeededRng((th.id || 'blueprint') + '_art_v2');
+
     // 1. Clean themed light-mode floor
     mctx.fillStyle = th.floor;
     mctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
 
+    // Subtle procedural theme-specific floor details on open tiles
+    mctx.save();
+    for (let ty = 1; ty < GRID_H - 1; ty++) {
+      for (let tx = 1; tx < GRID_W - 1; tx++) {
+        if (grid[ty][tx] !== 0) continue;
+        const r = floorRng();
+        if (r > 0.22) continue;
+        const x = tx * TILE;
+        const y = ty * TILE;
+        if (th.id === 'blueprint') {
+          mctx.strokeStyle = 'rgba(37, 99, 235, 0.085)';
+          mctx.lineWidth = 1.2;
+          mctx.beginPath();
+          if (r < 0.11) {
+            mctx.moveTo(x + 4, y + 10);
+            mctx.lineTo(x + 12, y + 10);
+            mctx.lineTo(x + 16, y + 6);
+            mctx.stroke();
+            mctx.fillStyle = 'rgba(37, 99, 235, 0.12)';
+            mctx.fillRect(x + 15, y + 5, 2.5, 2.5);
+          } else {
+            mctx.strokeRect(x + 6.5, y + 6.5, 7, 7);
+          }
+        } else if (th.id === 'sandstone') {
+          mctx.strokeStyle = 'rgba(180, 120, 48, 0.11)';
+          mctx.lineWidth = 1.2;
+          mctx.beginPath();
+          mctx.moveTo(x + 3, y + 8 + r * 20);
+          mctx.quadraticCurveTo(x + 10, y + 5 + r * 20, x + 17, y + 9 + r * 20);
+          mctx.stroke();
+        } else if (th.id === 'botanical') {
+          mctx.fillStyle = 'rgba(34, 154, 86, 0.07)';
+          mctx.beginPath();
+          mctx.arc(x + 6 + r * 25, y + 8 + r * 18, 2.4, 0, Math.PI * 2);
+          mctx.arc(x + 13, y + 14, 1.5, 0, Math.PI * 2);
+          mctx.fill();
+        } else if (th.id === 'arctic') {
+          mctx.strokeStyle = 'rgba(2, 132, 199, 0.11)';
+          mctx.lineWidth = 1;
+          mctx.beginPath();
+          mctx.moveTo(x + 4, y + 15);
+          mctx.lineTo(x + 10, y + 5);
+          mctx.lineTo(x + 16, y + 13);
+          mctx.stroke();
+        } else if (th.id === 'sakura') {
+          mctx.fillStyle = 'rgba(219, 39, 119, 0.11)';
+          mctx.beginPath();
+          mctx.ellipse(x + 10, y + 10, 3.2, 1.7, r * 12, 0, Math.PI * 2);
+          mctx.fill();
+        } else {
+          // foundry grated vents / hazard ticks
+          mctx.fillStyle = 'rgba(120, 113, 98, 0.09)';
+          mctx.fillRect(x + 4, y + 6, 12, 2);
+          mctx.fillRect(x + 4, y + 11, 12, 2);
+        }
+      }
+    }
+    mctx.restore();
+
     // Pixel-nostalgic checkerboard tiles inside central arena plaza
     mctx.fillStyle = th.plaza;
     mctx.fillRect(17 * TILE, 13 * TILE, 11 * TILE, 7 * TILE);
-    mctx.fillStyle = 'rgba(30, 41, 59, 0.035)';
+    mctx.fillStyle = 'rgba(30, 41, 59, 0.04)';
     for (let py = 13; py < 20; py++) {
       for (let px = 17; px < 28; px++) {
         if ((px + py) % 2 === 0) {
@@ -3629,19 +3021,26 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       }
     }
     mctx.strokeStyle = th.plazaBorder;
-    mctx.lineWidth = 1.5;
+    mctx.lineWidth = 1.8;
     mctx.strokeRect(17 * TILE + 0.5, 13 * TILE + 0.5, 11 * TILE - 1, 7 * TILE - 1);
 
-    // Subtle central retro pixel emblem
+    // Subtle central retro pixel emblem + cardinal crosshairs
     mctx.save();
     mctx.strokeStyle = th.plazaBorder;
-    mctx.lineWidth = 1.5;
+    mctx.lineWidth = 1.6;
     mctx.beginPath();
-    mctx.arc(CANVAS_W * 0.5, CANVAS_H * 0.5, 44, 0, Math.PI * 2);
+    mctx.arc(CANVAS_W * 0.5, CANVAS_H * 0.5, 46, 0, Math.PI * 2);
     mctx.stroke();
     mctx.setLineDash([4, 4]);
     mctx.beginPath();
-    mctx.arc(CANVAS_W * 0.5, CANVAS_H * 0.5, 26, 0, Math.PI * 2);
+    mctx.arc(CANVAS_W * 0.5, CANVAS_H * 0.5, 28, 0, Math.PI * 2);
+    mctx.stroke();
+    mctx.setLineDash([]);
+    mctx.beginPath();
+    mctx.moveTo(CANVAS_W * 0.5 - 12, CANVAS_H * 0.5);
+    mctx.lineTo(CANVAS_W * 0.5 + 12, CANVAS_H * 0.5);
+    mctx.moveTo(CANVAS_W * 0.5, CANVAS_H * 0.5 - 12);
+    mctx.lineTo(CANVAS_W * 0.5, CANVAS_H * 0.5 + 12);
     mctx.stroke();
     mctx.restore();
 
@@ -3659,17 +3058,29 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     }
     mctx.stroke();
 
-    // 2. Hard comic-pixel wall drop shadows
+    // 2. Contact Ambient Occlusion & 2.5D Comic-Pixel Drop Shadows
     mctx.fillStyle = th.shadow;
     for (let ty = 0; ty < GRID_H; ty++) {
       for (let tx = 0; tx < GRID_W; tx++) {
         if (grid[ty][tx] !== 0) {
-          mctx.fillRect(tx * TILE + 3, ty * TILE + 4, TILE, TILE);
+          mctx.fillRect(tx * TILE + 3.5, ty * TILE + 5, TILE, TILE);
+        }
+      }
+    }
+    mctx.fillStyle = 'rgba(15, 23, 42, 0.055)';
+    for (let ty = 0; ty < GRID_H; ty++) {
+      for (let tx = 0; tx < GRID_W; tx++) {
+        if (grid[ty][tx] === 0) continue;
+        if (ty + 1 < GRID_H && grid[ty + 1][tx] === 0) {
+          mctx.fillRect(tx * TILE, (ty + 1) * TILE, TILE, 6);
+        }
+        if (tx + 1 < GRID_W && grid[ty][tx + 1] === 0) {
+          mctx.fillRect((tx + 1) * TILE, ty * TILE, 5, TILE);
         }
       }
     }
 
-    // 3. Draw pixel-brick walls, cartoon bumper pillars & special candy tiles
+    // 3. Draw 2.5D pixel-brick walls, cartoon bumper pillars & special candy tiles
     for (let ty = 0; ty < GRID_H; ty++) {
       for (let tx = 0; tx < GRID_W; tx++) {
         const cell = grid[ty][tx];
@@ -3681,24 +3092,29 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
           mctx.fillStyle = th.wallFill;
           mctx.fillRect(x, y, TILE, TILE);
 
-          // Stepped 16-bit top pixel highlight & brick mortar lines
+          // Top bevel shine when open above
           mctx.fillStyle = th.wallHighlight;
-          mctx.fillRect(x, y, TILE, 4);
+          mctx.fillRect(x, y, TILE, (ty > 0 && grid[ty - 1][tx] === 0) ? 4 : 2.5);
 
-          mctx.fillStyle = 'rgba(30, 41, 59, 0.14)';
+          // Stepped 16-bit brick mortar lines
+          mctx.fillStyle = 'rgba(30, 41, 59, 0.13)';
           mctx.fillRect(x, y + 9, TILE, 1.5);
           mctx.fillRect(x + ((tx + ty) % 2 === 0 ? 6 : 13), y + 4, 1.5, 5);
           mctx.fillRect(x + ((tx + ty) % 2 === 0 ? 14 : 5), y + 10, 1.5, 6);
 
+          // 2.5D south extruded wall facade when corridor is below
           if (ty + 1 < GRID_H && grid[ty + 1][tx] === 0) {
             mctx.fillStyle = th.wallLip;
-            mctx.fillRect(x, y + TILE - 4, TILE, 4);
+            mctx.fillRect(x, y + TILE - 5.5, TILE, 5.5);
+            mctx.fillStyle = 'rgba(15, 23, 42, 0.14)';
+            mctx.fillRect(x + 4, y + TILE - 4.5, 1.5, 3.5);
+            mctx.fillRect(x + 14, y + TILE - 4.5, 1.5, 3.5);
           }
 
-          // Pixel rivet dot on free outer corners
+          // Pixel rivet specular on free outer top-left corners
           if (tx > 0 && grid[ty][tx - 1] === 0 && ty > 0 && grid[ty - 1][tx] === 0) {
-            mctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
-            mctx.fillRect(x + 2, y + 2, 2, 2);
+            mctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+            mctx.fillRect(x + 2, y + 2, 2.5, 2.5);
           }
         } else if (cell === 2) {
           // Cartoon-pixel Reinforced Booster Pillar (+15% dmg bounce!)
@@ -3712,9 +3128,8 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
           mctx.lineWidth = 2;
           mctx.strokeRect(x + 1, y + 1, TILE - 2, TILE - 2);
 
-          // 2x2 pixel white specular shine + diamond pixel core
           mctx.fillStyle = '#ffffff';
-          mctx.fillRect(x + 3, y + 3, 2, 2);
+          mctx.fillRect(x + 3, y + 3, 2.5, 2.5);
 
           mctx.fillStyle = th.pillarDot;
           mctx.beginPath();
@@ -3731,7 +3146,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
           mctx.fillRect(x, y, TILE, TILE);
 
           mctx.fillStyle = st.color;
-          mctx.fillRect(x + 2, y + 2, TILE - 4, 4);
+          mctx.fillRect(x + 2, y + 2, TILE - 4, 4.5);
 
           mctx.fillStyle = '#ffffff';
           mctx.fillRect(x + 3, y + 3, 2.5, 2.5);
@@ -3777,109 +3192,29 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       }
     }
     mctx.stroke();
+
+    // 5. Subtle warm outer vignette framing the arena
+    const vig = mctx.createRadialGradient(
+      CANVAS_W * 0.5, CANVAS_H * 0.5, CANVAS_H * 0.36,
+      CANVAS_W * 0.5, CANVAS_H * 0.5, CANVAS_W * 0.68
+    );
+    vig.addColorStop(0, 'rgba(15, 23, 42, 0)');
+    vig.addColorStop(1, 'rgba(15, 23, 42, 0.065)');
+    mctx.fillStyle = vig;
+    mctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
   }
 
   // ==================== GEOMETRY, DDA RAYCAST & PATHFINDING ====================
-  // Exact Amanatides-Woo DDA raycast against tile grid
   function castRay(ox, oy, dx, dy, maxDist) {
-    let mapX = Math.floor(ox / TILE);
-    let mapY = Math.floor(oy / TILE);
-
-    if (isSolidTile(mapX, mapY)) {
-      return { hit: true, x: ox, y: oy, dist: 0, nx: -Math.sign(dx), ny: -Math.sign(dy), tileX: mapX, tileY: mapY };
-    }
-
-    const deltaDistX = dx === 0 ? 1e30 : Math.abs(TILE / dx);
-    const deltaDistY = dy === 0 ? 1e30 : Math.abs(TILE / dy);
-
-    let stepX, stepY;
-    let sideDistX, sideDistY;
-
-    if (dx < 0) {
-      stepX = -1;
-      sideDistX = ((ox / TILE) - mapX) * deltaDistX;
-    } else {
-      stepX = 1;
-      sideDistX = (mapX + 1 - (ox / TILE)) * deltaDistX;
-    }
-
-    if (dy < 0) {
-      stepY = -1;
-      sideDistY = ((oy / TILE) - mapY) * deltaDistY;
-    } else {
-      stepY = 1;
-      sideDistY = (mapY + 1 - (oy / TILE)) * deltaDistY;
-    }
-
-    let dist = 0;
-    let side = 0; // 0 = hit X face (vertical wall), 1 = hit Y face (horizontal wall)
-
-    for (let iter = 0; iter < 120; iter++) {
-      if (sideDistX < sideDistY) {
-        dist = sideDistX;
-        sideDistX += deltaDistX;
-        mapX += stepX;
-        side = 0;
-      } else {
-        dist = sideDistY;
-        sideDistY += deltaDistY;
-        mapY += stepY;
-        side = 1;
-      }
-
-      if (dist > maxDist) {
-        return {
-          hit: false,
-          x: ox + dx * maxDist,
-          y: oy + dy * maxDist,
-          dist: maxDist,
-          nx: 0,
-          ny: 0
-        };
-      }
-
-      if (isSolidTile(mapX, mapY)) {
-        const hx = ox + dx * dist;
-        const hy = oy + dy * dist;
-        const nx = side === 0 ? -stepX : 0;
-        const ny = side === 1 ? -stepY : 0;
-        return { hit: true, x: hx, y: hy, dist, nx, ny, tileX: mapX, tileY: mapY };
-      }
-    }
-
-    return {
-      hit: false,
-      x: ox + dx * maxDist,
-      y: oy + dy * maxDist,
-      dist: maxDist,
-      nx: 0,
-      ny: 0
-    };
+    return MazeCore.castRayDir(grid, ox, oy, dx, dy, maxDist);
   }
 
   function hasLineOfSight(x1, y1, x2, y2) {
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const d = hypot(dx, dy);
-    if (d < 1) return true;
-    const res = castRay(x1, y1, dx / d, dy / d, d);
-    return !res.hit || res.dist >= d - 2;
+    return MazeCore.hasLineOfSightGrid(grid, x1, y1, x2, y2);
   }
 
-  // Segment-to-circle hit test returning distance along segment if hit, else null
   function segmentCircleHit(x1, y1, dx, dy, segLen, cx, cy, r) {
-    const fx = x1 - cx;
-    const fy = y1 - cy;
-    const b = 2 * (fx * dx + fy * dy);
-    const c = fx * fx + fy * fy - r * r;
-    let disc = b * b - 4 * c;
-    if (disc < 0) return null;
-    disc = Math.sqrt(disc);
-    const t1 = (-b - disc) * 0.5;
-    if (t1 >= 0 && t1 <= segLen) return t1;
-    const t2 = (-b + disc) * 0.5;
-    if (t2 >= 0 && t2 <= segLen) return t2;
-    return null;
+    return MazeCore.segmentCircleHitDir(x1, y1, dx, dy, segLen, cx, cy, r);
   }
 
   // Trace a bouncing ray up to maxBounces to see if it hits a living enemy bot
@@ -3896,7 +3231,6 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       const wallHit = castRay(x, y, dx, dy, remaining);
       const segLen = wallHit.dist;
 
-      // Check enemy bots along this segment (only consider actual bounces when seg >= 1 for bank shots, or any)
       let bestBot = null;
       let bestT = Infinity;
       for (const b of bots) {
@@ -3909,9 +3243,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       }
 
       if (bestBot) {
-        const hitX = x + dx * bestT;
-        const hitY = y + dy * bestT;
-        points.push({ x: hitX, y: hitY });
+        points.push({ x: x + dx * bestT, y: y + dy * bestT });
         return {
           hit: true,
           target: bestBot,
@@ -3930,7 +3262,6 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       remaining -= segLen;
       if (bounces >= maxBounces) break;
 
-      // Reflect
       if (wallHit.nx !== 0) dx = -dx;
       if (wallHit.ny !== 0) dy = -dy;
       x = wallHit.x + wallHit.nx * 0.8;
@@ -3941,118 +3272,8 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     return { hit: false, target: null, bounces, totalDist: maxRange, points };
   }
 
-  // Snap any world coordinate to nearest center-walkable tile
-  function nearestWalkableTile(x, y) {
-    const cx = clamp(Math.floor(x / TILE), 1, GRID_W - 2);
-    const cy = clamp(Math.floor(y / TILE), 1, GRID_H - 2);
-    if (walkableCenter[cy][cx]) return { tx: cx, ty: cy };
-
-    let best = null;
-    let bestD = Infinity;
-    for (let r = 1; r <= 4; r++) {
-      for (let dy = -r; dy <= r; dy++) {
-        for (let dx = -r; dx <= r; dx++) {
-          const nx = cx + dx;
-          const ny = cy + dy;
-          if (nx > 0 && ny > 0 && nx < GRID_W - 1 && ny < GRID_H - 1 && walkableCenter[ny][nx]) {
-            const d = dx * dx + dy * dy;
-            if (d < bestD) {
-              bestD = d;
-              best = { tx: nx, ty: ny };
-            }
-          }
-        }
-      }
-      if (best) return best;
-    }
-    return { tx: 2, ty: 2 };
-  }
-
-  // Fast A* on the 45x33 center-walkable spine (zero corner snagging!)
   function findPath(startX, startY, goalX, goalY) {
-    const start = nearestWalkableTile(startX, startY);
-    const goal = nearestWalkableTile(goalX, goalY);
-    if (start.tx === goal.tx && start.ty === goal.ty) {
-      return [{ x: goal.tx * TILE + TILE * 0.5, y: goal.ty * TILE + TILE * 0.5 }];
-    }
-
-    const totalNodes = GRID_W * GRID_H;
-    const gScore = new Float32Array(totalNodes).fill(1e9);
-    const cameFrom = new Int32Array(totalNodes).fill(-1);
-    const closed = new Uint8Array(totalNodes);
-
-    const startIdx = start.ty * GRID_W + start.tx;
-    const goalIdx = goal.ty * GRID_W + goal.tx;
-    gScore[startIdx] = 0;
-
-    // Simple binary-free small open list (grid is small, max ~600 center tiles -> <0.15ms)
-    const open = [{ idx: startIdx, f: Math.abs(goal.tx - start.tx) + Math.abs(goal.ty - start.ty) }];
-
-    const dirs = [
-      [1, 0, 1],
-      [-1, 0, 1],
-      [0, 1, 1],
-      [0, -1, 1]
-    ];
-
-    while (open.length > 0) {
-      let bestPos = 0;
-      for (let i = 1; i < open.length; i++) {
-        if (open[i].f < open[bestPos].f) bestPos = i;
-      }
-      const cur = open.splice(bestPos, 1)[0];
-      if (cur.idx === goalIdx) break;
-      if (closed[cur.idx]) continue;
-      closed[cur.idx] = 1;
-
-      const cx = cur.idx % GRID_W;
-      const cy = (cur.idx - cx) / GRID_W;
-      const curG = gScore[cur.idx];
-
-      for (const [dx, dy, cost] of dirs) {
-        const nx = cx + dx;
-        const ny = cy + dy;
-        if (nx <= 0 || ny <= 0 || nx >= GRID_W - 1 || ny >= GRID_H - 1) continue;
-        if (!walkableCenter[ny][nx]) continue;
-        const nIdx = ny * GRID_W + nx;
-        if (closed[nIdx]) continue;
-        const tentativeG = curG + cost;
-        if (tentativeG < gScore[nIdx]) {
-          gScore[nIdx] = tentativeG;
-          cameFrom[nIdx] = cur.idx;
-          const h = Math.abs(goal.tx - nx) + Math.abs(goal.ty - ny);
-          open.push({ idx: nIdx, f: tentativeG + h });
-        }
-      }
-    }
-
-    if (cameFrom[goalIdx] === -1) return [];
-
-    // Reconstruct path and thin consecutive collinear tiles
-    const raw = [];
-    let cur = goalIdx;
-    while (cur !== -1 && cur !== startIdx) {
-      const tx = cur % GRID_W;
-      const ty = (cur - tx) / GRID_W;
-      raw.push({ x: tx * TILE + TILE * 0.5, y: ty * TILE + TILE * 0.5 });
-      cur = cameFrom[cur];
-    }
-    raw.reverse();
-
-    // Keep every 2nd node or turning corners for smooth steering
-    const smooth = [];
-    for (let i = 0; i < raw.length; i++) {
-      if (i === 0 || i === raw.length - 1) {
-        smooth.push(raw[i]);
-      } else {
-        const prev = raw[i - 1];
-        const next = raw[i + 1];
-        const sameX = prev.x === raw[i].x && raw[i].x === next.x;
-        const sameY = prev.y === raw[i].y && raw[i].y === next.y;
-        if (!sameX && !sameY) smooth.push(raw[i]);
-      }
-    }
-    return smooth;
+    return MazeCore.findPathGrid(walkableCenter, startX, startY, goalX, goalY);
   }
 
   // Resolve circle vs solid grid tiles cleanly
@@ -4217,20 +3438,9 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       const maxAmmo = isPlayer ? PLAYER_MAG_SIZE : AI_MAG_SIZE;
       const maxHp = isPlayer ? PLAYER_MAX_HP : MAX_HP;
 
-      // Movement speed tuned fairly across modes (0.5x tactical pace)
-      let baseSpeed = isPlayer ? 76 : isCode ? 72 : (64 + agg * 14 - cau * 5);
-      if (!isPlayer && !isCode) {
-        if (preset.id === 'rusher') baseSpeed += 6;
-        if (preset.id === 'flanker') baseSpeed += 4;
-        if (preset.id === 'coward') baseSpeed += 5;
-      }
-
-      // Fire cooldown tuned fairly across modes
-      let fireRate = isPlayer ? 0.28 : isCode ? 0.36 : (0.76 - agg * 0.24);
-      if (!isPlayer && !isCode) {
-        if (preset.id === 'rusher') fireRate = Math.max(0.42, fireRate - 0.06);
-        if (preset.id === 'sniper') fireRate += 0.16;
-      }
+      // Equalized physics across Built-in AI and Code Bots for a 100% fair battlefield
+      const baseSpeed = isPlayer ? (arenaRules.playerAimbot ? 82 : BOT_BASE_SPEED) : BOT_BASE_SPEED;
+      const fireRate = isPlayer ? (arenaRules.playerAimbot ? 0.28 : BOT_FIRE_COOLDOWN) : BOT_FIRE_COOLDOWN;
 
       const bot = {
         id: idx,
@@ -4410,7 +3620,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
         hitWall: hit.hit && !hitEnemy,
         hitPillar,
         tileType: hitTileType,
-        specialTile: specialTileName(hitTileType),
+        specialTile: MazeCore.specialTileName(hitTileType),
         hitEnemy
       });
     }
@@ -4827,8 +4037,8 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
 
     updateBotReload(bot, dt);
 
-    // Every 2nd shot (Shot #2, #4, #6...) arms automatic Aimbot lock-on!
-    bot.aimbotReady = bot.shotsFired % 2 === 1;
+    // Every 2nd shot (Shot #2, #4, #6...) arms automatic Aimbot lock-on when enabled!
+    bot.aimbotReady = Boolean(arenaRules.playerAimbot) && (bot.shotsFired % 2 === 1);
     if (bot.aimbotReady) {
       if (bot.aimbotProbeTimer <= 0 || !bot.aimbotLock || !bot.aimbotLock.target || !bot.aimbotLock.target.alive) {
         bot.aimbotLock = computePlayerAimbotLock(bot);
@@ -4867,6 +4077,22 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       wantRegen = keysDown.has('Period') || keysDown.has('Numpad0') || (!bothHumans && (keysDown.has('KeyE') || keysDown.has('KeyQ')));
     }
 
+    // Mobile / Touch Joystick direct-steer integration (for P1 or sole human player)
+    const touchCtrl = window.MazeBots && window.MazeBots.Touch;
+    const touchIn = touchCtrl && (!bothHumans || bot.role === 'p1') ? touchCtrl.getInput() : null;
+    let touchUsed = false;
+    const turnRate = BOT_MAX_TURN_RATE * getTurnMultiplier(bot);
+    if (touchIn) {
+      if (touchIn.fire) wantFire = true;
+      if (touchIn.regen) wantRegen = true;
+      if (touchIn.active && touchIn.magnitude > 0.15) {
+        touchUsed = true;
+        const angleErr = Math.abs(normalizeAngle(touchIn.angle - bot.bodyAngle));
+        bot.bodyAngle = turnToward(bot.bodyAngle, touchIn.angle, turnRate * dt);
+        throttle = touchIn.magnitude * (angleErr > 1.25 ? 0.25 : 1.0);
+      }
+    }
+
     if (wantRegen) {
       triggerRegen(bot);
     }
@@ -4877,8 +4103,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     }
     bot.prevThrottle = throttle;
 
-    const turnRate = 2.75 * getTurnMultiplier(bot); // rad/s
-    if (turnInput !== 0) {
+    if (!touchUsed && turnInput !== 0) {
       bot.bodyAngle = normalizeAngle(bot.bodyAngle + turnInput * turnRate * dt);
     }
 
@@ -4931,7 +4156,162 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     }
   }
 
-  // Sandboxed Custom AI-Coded Robot Controller (enforces all arena physics & rules strictly!)
+  function buildCodeBotSnapshot(bot) {
+    const enemiesSnap = [];
+    for (const e of bots) {
+      if (!e.alive || e.id === bot.id) continue;
+      const d = hypot(e.x - bot.x, e.y - bot.y);
+      const visible = d < 580 && hasLineOfSight(bot.x, bot.y, e.x, e.y);
+      if (arenaRules.fogOfWar && !visible) continue;
+      enemiesSnap.push({
+        id: e.id,
+        name: e.name,
+        x: e.x,
+        y: e.y,
+        vx: e.vx,
+        vy: e.vy,
+        angle: e.bodyAngle,
+        hp: e.hp,
+        maxHp: e.maxHp,
+        isPlayer: e.isPlayer,
+        dist: d,
+        visible,
+        shieldHp: e.shieldHp,
+        reflecting: e.reflectTimer > 0,
+        reloading: e.reloading,
+        stunned: e.stunTimer > 0,
+        speedBoost: e.speedTimer > 0,
+        weaponType: e.weaponCharges > 0 ? e.weaponType : null
+      });
+    }
+
+    const eventsSnap = bot.eventQueue.length ? bot.eventQueue.splice(0, bot.eventQueue.length) : [];
+    return {
+      time: matchTime,
+      events: eventsSnap,
+      arena: {
+        width: CANVAS_W,
+        height: CANVAS_H,
+        safeZone: getSafeZoneSnapshot()
+      },
+      me: {
+        id: bot.id,
+        x: bot.x,
+        y: bot.y,
+        vx: bot.vx,
+        vy: bot.vy,
+        angle: bot.bodyAngle,
+        hp: bot.hp,
+        maxHp: bot.maxHp,
+        ammo: bot.ammo,
+        maxAmmo: bot.maxAmmo,
+        reloading: bot.reloading,
+        reloadTimer: bot.reloadTimer,
+        fireCooldown: bot.fireCooldown,
+        regenCooldown: bot.regenCooldown,
+        radius: BOT_RADIUS,
+        buffs: {
+          shieldHp: bot.shieldHp,
+          shieldTimer: bot.shieldTimer,
+          reflectTimer: bot.reflectTimer,
+          speedTimer: bot.speedTimer,
+          stunTimer: bot.stunTimer,
+          weaponType: bot.weaponType,
+          weaponCharges: bot.weaponCharges
+        }
+      },
+      lidar: bot.lidarRays.map(r => ({
+        relAngle: r.relAngle,
+        worldAngle: r.worldAngle,
+        dist: r.dist,
+        x: r.x,
+        y: r.y,
+        hitWall: r.hitWall,
+        hitPillar: Boolean(r.hitPillar),
+        tileType: r.tileType || 0,
+        specialTile: r.specialTile || null,
+        hitEnemy: Boolean(r.hitEnemy)
+      })),
+      enemies: enemiesSnap,
+      bullets: bullets.map(b => ({
+        ownerId: b.ownerId,
+        x: b.x,
+        y: b.y,
+        vx: b.vx,
+        vy: b.vy,
+        bounces: b.bounces,
+        maxBounces: b.maxBounces !== undefined ? b.maxBounces : BULLET_MAX_BOUNCES,
+        supercharged: Boolean(b.supercharged),
+        piercing: Boolean(b.piercing),
+        penetrate: b.penetrateLeft > 0,
+        penetrateLeft: b.penetrateLeft || 0,
+        ultraRicochet: Boolean(b.ultraRicochet),
+        splitCount: b.splitCount || 0,
+        remainingRange: Math.max(0, b.maxRange - b.distance)
+      })),
+      powerups: powerups.map(p => ({
+        id: p.id,
+        type: p.type,
+        x: p.x,
+        y: p.y,
+        dist: hypot(p.x - bot.x, p.y - bot.y)
+      })),
+      traps: traps.map(tr => ({
+        x: tr.x,
+        y: tr.y,
+        ownerId: tr.ownerId,
+        armed: tr.armTimer <= 0,
+        armTimer: tr.armTimer,
+        life: tr.life,
+        dist: hypot(tr.x - bot.x, tr.y - bot.y)
+      })),
+      rules: {
+        maxAmmo: bot.maxAmmo,
+        reloadPerBullet: RELOAD_PER_BULLET,
+        maxHp: MAX_HP,
+        playerMaxHp: PLAYER_MAX_HP,
+        playerMaxAmmo: PLAYER_MAG_SIZE,
+        playerAimbot: Boolean(arenaRules.playerAimbot),
+        bulletDamage: BULLET_DAMAGE,
+        bulletSpeed: BULLET_SPEED,
+        maxRange: BULLET_MAX_RANGE,
+        maxBounces: BULLET_MAX_BOUNCES,
+        fogOfWar: arenaRules.fogOfWar,
+        suddenDeathStart: arenaRules.suddenDeathStart,
+        suddenDeathDps: arenaRules.suddenDeathDps,
+        regenCost: REGEN_AMMO_COST,
+        regenPct: REGEN_HP_PCT,
+        regenCooldown: REGEN_COOLDOWN,
+        botSpeed: BOT_BASE_SPEED,
+        codeBotSpeed: BOT_BASE_SPEED,
+        maxTurnRate: BOT_MAX_TURN_RATE,
+        fireCooldown: BOT_FIRE_COOLDOWN,
+        muzzleOffset: BOT_RADIUS + 5,
+        botRadius: BOT_RADIUS,
+        bulletRadius: BULLET_RADIUS,
+        pickupRadius: BOT_RADIUS + 14,
+        trapTriggerRadius: BOT_RADIUS + 13
+      }
+    };
+  }
+
+  function stepCodeBotSyncRunner(bot, runner) {
+    if (!runner || !runner.syncThink) return;
+    try {
+      const snapshot = buildCodeBotSnapshot(bot);
+      snapshot.memory = runner.syncMemory;
+      snapshot.brain = runner.syncBrain;
+      snapshot.maze = buildSyncMazeApi();
+      const act = runner.syncThink(snapshot);
+      runner.lastAction = Sandbox.normalizeAction(act);
+    } catch (err) {
+      runner.error = err.message || String(err);
+      bot.codeError = runner.error;
+      pushFeed(`${bot.name} code error: ${runner.error}`, '#b71c1c');
+    }
+  }
+
+  // Sandboxed Custom AI-Coded Robot Controller (equalized physics + holonomic & tank control freedom!)
   function updateCodeBot(bot, dt) {
     if (!bot.alive) return;
 
@@ -4953,200 +4333,79 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       return;
     }
 
-    // Timeout guard for genuinely hung Web Workers (resists tab-switch & screenshot stalls)
-    if (runner.worker && runner.pending) {
-      runner.pendingSimTime += dt;
-      if (runner.pendingSimTime > 0.65 && performance.now() - runner.pendingSince > 650) {
-        try { runner.worker.terminate(); } catch (_) {}
-        runner.worker = null;
-        runner.pending = false;
-        runner.pendingSimTime = 0;
-        runner.error = 'Timeout (>650ms)';
-        bot.codeError = runner.error;
-        bot.stateLabel = 'TIMEOUT';
-        pushFeed(`${bot.name} timed out (>650ms) and was halted!`, '#b71c1c');
-        return;
-      }
-    } else {
-      runner.pendingSimTime = 0;
-    }
-
-    // Dispatch state snapshot to sandbox at ~30Hz
-    bot.codeTickAccum += dt;
-    if (runner.ready && !runner.pending && bot.codeTickAccum >= 0.032) {
-      bot.codeTickAccum = 0;
-
-      const enemiesSnap = [];
-      for (const e of bots) {
-        if (!e.alive || e.id === bot.id) continue;
-        const d = hypot(e.x - bot.x, e.y - bot.y);
-        const visible = d < 580 && hasLineOfSight(bot.x, bot.y, e.x, e.y);
-        if (arenaRules.fogOfWar && !visible) continue;
-        enemiesSnap.push({
-          id: e.id,
-          name: e.name,
-          x: e.x,
-          y: e.y,
-          vx: e.vx,
-          vy: e.vy,
-          angle: e.bodyAngle,
-          hp: e.hp,
-          maxHp: e.maxHp,
-          isPlayer: e.isPlayer,
-          dist: d,
-          visible,
-          shieldHp: e.shieldHp,
-          reflecting: e.reflectTimer > 0,
-          reloading: e.reloading,
-          stunned: e.stunTimer > 0,
-          speedBoost: e.speedTimer > 0,
-          weaponType: e.weaponCharges > 0 ? e.weaponType : null
-        });
-      }
-
-      const eventsSnap = bot.eventQueue.length ? bot.eventQueue.splice(0, bot.eventQueue.length) : [];
-      const snapshot = {
-        time: matchTime,
-        events: eventsSnap,
-        me: {
-          id: bot.id,
-          x: bot.x,
-          y: bot.y,
-          vx: bot.vx,
-          vy: bot.vy,
-          angle: bot.bodyAngle,
-          hp: bot.hp,
-          maxHp: bot.maxHp,
-          ammo: bot.ammo,
-          maxAmmo: bot.maxAmmo,
-          reloading: bot.reloading,
-          reloadTimer: bot.reloadTimer,
-          fireCooldown: bot.fireCooldown,
-          regenCooldown: bot.regenCooldown,
-          radius: BOT_RADIUS,
-          buffs: {
-            shieldHp: bot.shieldHp,
-            shieldTimer: bot.shieldTimer,
-            reflectTimer: bot.reflectTimer,
-            speedTimer: bot.speedTimer,
-            stunTimer: bot.stunTimer,
-            weaponType: bot.weaponType,
-            weaponCharges: bot.weaponCharges
-          }
-        },
-        lidar: bot.lidarRays.map(r => ({
-          relAngle: r.relAngle,
-          worldAngle: r.worldAngle,
-          dist: r.dist,
-          x: r.x,
-          y: r.y,
-          hitWall: r.hitWall,
-          hitPillar: Boolean(r.hitPillar),
-          tileType: r.tileType || 0,
-          specialTile: r.specialTile || null,
-          hitEnemy: Boolean(r.hitEnemy)
-        })),
-        enemies: enemiesSnap,
-        bullets: bullets.map(b => ({
-          ownerId: b.ownerId,
-          x: b.x,
-          y: b.y,
-          vx: b.vx,
-          vy: b.vy,
-          bounces: b.bounces,
-          maxBounces: b.maxBounces !== undefined ? b.maxBounces : BULLET_MAX_BOUNCES,
-          supercharged: Boolean(b.supercharged),
-          piercing: Boolean(b.piercing),
-          penetrate: b.penetrateLeft > 0,
-          penetrateLeft: b.penetrateLeft || 0,
-          ultraRicochet: Boolean(b.ultraRicochet),
-          splitCount: b.splitCount || 0,
-          remainingRange: Math.max(0, b.maxRange - b.distance)
-        })),
-        powerups: powerups.map(p => ({
-          id: p.id,
-          type: p.type,
-          x: p.x,
-          y: p.y,
-          dist: hypot(p.x - bot.x, p.y - bot.y)
-        })),
-        traps: traps.map(tr => ({
-          x: tr.x,
-          y: tr.y,
-          ownerId: tr.ownerId,
-          armed: tr.armTimer <= 0,
-          armTimer: tr.armTimer,
-          life: tr.life,
-          dist: hypot(tr.x - bot.x, tr.y - bot.y)
-        })),
-        rules: {
-          maxAmmo: bot.maxAmmo,
-          reloadPerBullet: RELOAD_PER_BULLET,
-          maxHp: MAX_HP,
-          playerMaxHp: PLAYER_MAX_HP,
-          playerMaxAmmo: PLAYER_MAG_SIZE,
-          bulletDamage: BULLET_DAMAGE,
-          bulletSpeed: BULLET_SPEED,
-          maxRange: BULLET_MAX_RANGE,
-          maxBounces: BULLET_MAX_BOUNCES,
-          fogOfWar: arenaRules.fogOfWar,
-          regenCost: REGEN_AMMO_COST,
-          regenPct: REGEN_HP_PCT,
-          regenCooldown: REGEN_COOLDOWN,
-          codeBotSpeed: 72,
-          maxTurnRate: 2.75,
-          fireCooldown: 0.36,
-          muzzleOffset: BOT_RADIUS + 5,
-          botRadius: BOT_RADIUS,
-          bulletRadius: BULLET_RADIUS,
-          pickupRadius: BOT_RADIUS + 14,
-          trapTriggerRadius: BOT_RADIUS + 13
-        }
-      };
-
-      if (runner.worker) {
-        runner.pending = true;
-        runner.pendingSince = performance.now();
-        runner.pendingSimTime = 0;
-        runner.reqId++;
-        runner.worker.postMessage({ type: 'tick', reqId: runner.reqId, state: snapshot });
-      } else if (runner.syncThink) {
-        try {
-          snapshot.memory = runner.syncMemory;
-          snapshot.brain = runner.syncBrain;
-          snapshot.maze = buildSyncMazeApi();
-          const act = runner.syncThink(snapshot) || {};
-          runner.lastAction = {
-            throttle: Number.isFinite(act.throttle) ? clamp(act.throttle, -1, 1) : 0,
-            turn: Number.isFinite(act.turn) ? clamp(act.turn, -1, 1) : 0,
-            fire: Boolean(act.fire),
-            regen: Boolean(act.regen),
-            say: typeof act.say === 'string' ? act.say.trim().slice(0, 22) : ''
-          };
-        } catch (err) {
-          runner.error = err.message || String(err);
+    if (!headlessMode) {
+      // Timeout guard for genuinely hung Web Workers (resists tab-switch & screenshot stalls)
+      if (runner.worker && runner.pending) {
+        runner.pendingSimTime += dt;
+        if (runner.pendingSimTime > 0.65 && performance.now() - runner.pendingSince > 650) {
+          try { runner.worker.terminate(); } catch (_) {}
+          runner.worker = null;
+          runner.pending = false;
+          runner.pendingSimTime = 0;
+          runner.error = 'Timeout (>650ms)';
           bot.codeError = runner.error;
-          pushFeed(`${bot.name} code error: ${runner.error}`, '#b71c1c');
+          bot.stateLabel = 'TIMEOUT';
+          pushFeed(`${bot.name} timed out (>650ms) and was halted!`, '#b71c1c');
           return;
         }
+      } else {
+        runner.pendingSimTime = 0;
+      }
+
+      // Dispatch state snapshot to sandbox at ~30Hz
+      bot.codeTickAccum += dt;
+      if (runner.ready && !runner.pending && bot.codeTickAccum >= 0.032) {
+        bot.codeTickAccum = 0;
+        const snapshot = buildCodeBotSnapshot(bot);
+        if (runner.worker) {
+          runner.pending = true;
+          runner.pendingSince = performance.now();
+          runner.pendingSimTime = 0;
+          runner.reqId++;
+          runner.worker.postMessage({ type: 'tick', reqId: runner.reqId, state: snapshot });
+        } else if (runner.syncThink) {
+          stepCodeBotSyncRunner(bot, runner);
+          if (runner.error) return;
+        }
       }
     }
 
-    // Apply legally clamped tank action returned by the AI's code
+    // Apply legally clamped action (supports BOTH Holonomic Vector+Aim and Classic Tank controls!)
     const act = runner.lastAction;
-    const turnRate = 2.75 * getTurnMultiplier(bot); // strictly enforced equal to player/AI max turn rate
-    if (act.turn !== 0) {
-      bot.bodyAngle = normalizeAngle(bot.bodyAngle + clamp(act.turn, -1, 1) * turnRate * dt);
+    const turnRate = BOT_MAX_TURN_RATE * getTurnMultiplier(bot);
+    const effSpeed = bot.baseSpeed * getSpeedMultiplier(bot);
+    let desiredVx = 0;
+    let desiredVy = 0;
+
+    if (Number.isFinite(act.moveX) || Number.isFinite(act.moveY)) {
+      let mx = Number.isFinite(act.moveX) ? act.moveX : 0;
+      let my = Number.isFinite(act.moveY) ? act.moveY : 0;
+      const mag = hypot(mx, my);
+      if (mag > 1) {
+        mx /= mag;
+        my /= mag;
+      }
+      desiredVx = mx * effSpeed;
+      desiredVy = my * effSpeed;
+      if (Number.isFinite(act.aimAngle)) {
+        bot.bodyAngle = turnToward(bot.bodyAngle, act.aimAngle, turnRate * dt);
+      } else if (mag > 0.08) {
+        bot.bodyAngle = turnToward(bot.bodyAngle, Math.atan2(my, mx), turnRate * dt);
+      }
+    } else {
+      if (Number.isFinite(act.aimAngle)) {
+        bot.bodyAngle = turnToward(bot.bodyAngle, act.aimAngle, turnRate * dt);
+      } else if (act.turn !== 0) {
+        bot.bodyAngle = normalizeAngle(bot.bodyAngle + clamp(act.turn, -1, 1) * turnRate * dt);
+      }
+      const rawThrottle = clamp(act.throttle, -1, 1);
+      const scaledThrottle = rawThrottle < 0 ? rawThrottle * 0.72 : rawThrottle;
+      desiredVx = Math.cos(bot.bodyAngle) * effSpeed * scaledThrottle;
+      desiredVy = Math.sin(bot.bodyAngle) * effSpeed * scaledThrottle;
     }
 
-    const rawThrottle = clamp(act.throttle, -1, 1);
-    const scaledThrottle = rawThrottle < 0 ? rawThrottle * 0.72 : rawThrottle;
-    const effSpeed = bot.baseSpeed * getSpeedMultiplier(bot);
-    const desiredVx = Math.cos(bot.bodyAngle) * effSpeed * scaledThrottle;
-    const desiredVy = Math.sin(bot.bodyAngle) * effSpeed * scaledThrottle;
-    const accel = 9.0;
-    bot.vx += (desiredVx - bot.vx) * Math.min(1, accel * dt);
-    bot.vy += (desiredVy - bot.vy) * Math.min(1, accel * dt);
+    bot.vx += (desiredVx - bot.vx) * Math.min(1, BOT_ACCEL * dt);
+    bot.vy += (desiredVy - bot.vy) * Math.min(1, BOT_ACCEL * dt);
 
     bot.x += bot.vx * dt;
     bot.y += bot.vy * dt;
@@ -5552,6 +4811,18 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       moveY += dodge.y * dodgeWeight * 0.7;
     }
 
+    // Sudden Death Storm awareness: steer inward when outside or near the shrinking ring
+    if (safeZone.active || safeZone.warning) {
+      const sdx = safeZone.cx - bot.x;
+      const sdy = safeZone.cy - bot.y;
+      const sDist = hypot(sdx, sdy);
+      if (sDist > safeZone.radius - 28 && sDist > 1) {
+        const urgency = sDist > safeZone.radius ? 2.4 : 1.1;
+        moveX += (sdx / sDist) * urgency;
+        moveY += (sdy / sDist) * urgency;
+      }
+    }
+
     // Apply LiDAR wall avoidance
     if (hypot(moveX, moveY) > 0.05) {
       const safe = applyLidarWallAvoidance(bot, moveX, moveY);
@@ -5631,28 +4902,27 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
 
     if (liningUpShot) {
       const turnError = Math.abs(normalizeAngle(desiredFireAngle - bot.bodyAngle));
-      // Slow chassis smoothly while pivoting to face the shot (Snipers can still reverse while facing target)
       if (isBankShotAttempt || turnError > 0.35) {
         desiredSpeed *= bot.presetId === 'sniper' ? 0.35 : 0.22;
       }
     }
 
-    // Smooth acceleration & movement (0.5x tactical pace, boosted by Speed Up / slowed by Trap Stun)
+    // Equalized acceleration & velocity cap (matches Code Bot cap strictly!)
     const speedMult = getSpeedMultiplier(bot);
     const turnMult = getTurnMultiplier(bot);
-    const desiredVx = moveX * desiredSpeed * speedMult;
-    const desiredVy = moveY * desiredSpeed * speedMult;
-    const accel = 5.2;
-    bot.vx += (desiredVx - bot.vx) * Math.min(1, accel * dt);
-    bot.vy += (desiredVy - bot.vy) * Math.min(1, accel * dt);
+    const cappedSpeed = Math.min(desiredSpeed, bot.baseSpeed);
+    const desiredVx = moveX * cappedSpeed * speedMult;
+    const desiredVy = moveY * cappedSpeed * speedMult;
+    bot.vx += (desiredVx - bot.vx) * Math.min(1, BOT_ACCEL * dt);
+    bot.vy += (desiredVy - bot.vy) * Math.min(1, BOT_ACCEL * dt);
 
     bot.x += bot.vx * dt;
     bot.y += bot.vy * dt;
     resolveWallCollisions(bot);
 
-    // Rotate whole chassis: toward firing line when lining up a shot, otherwise toward velocity
+    // Rotate whole chassis using equalized BOT_MAX_TURN_RATE
     if (liningUpShot) {
-      const bodyTurnSpeed = (bot.presetId === 'sniper' ? 3.8 : 4.2) * turnMult;
+      const bodyTurnSpeed = BOT_MAX_TURN_RATE * turnMult;
       bot.bodyAngle = turnToward(bot.bodyAngle, desiredFireAngle, bodyTurnSpeed * dt);
     } else {
       const speedNow = hypot(bot.vx, bot.vy);
@@ -5988,7 +5258,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
             spawnParticles(hx, hy, POWERUP_TYPES.reflect_shield.color, 12, 130, 0.3);
           } else {
             bot.shotsHit++;
-            applyDirectDamage(bot, other, 28, bounces > 0 ? `${bounces}-bounce laser beam` : 'laser beam', false, bounces, false);
+            applyDirectDamage(bot, other, 28, bounces > 0 ? `${bounces}-bounce laser beam` : 'laser beam', false, bounces, false, true);
           }
         }
       }
@@ -6009,6 +5279,8 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       y = wallHit.y + wallHit.ny * 0.8;
       bounces++;
     }
+
+    checkMatchEnd();
 
     laserBeams.push({
       points,
@@ -6225,7 +5497,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
             continue;
           }
 
-          applyBulletHit(b, hitBot);
+          applyBulletHit(b, hitBot, true);
 
           // PIERCING SHOT: passes straight through enemy robots!
           if (b.piercing) {
@@ -6434,6 +5706,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
         bullets.splice(i, 1);
       }
     }
+    checkMatchEnd();
   }
 
   function recordTimeline(text) {
@@ -6441,7 +5714,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     if (matchTimeline.length > 36) matchTimeline.shift();
   }
 
-  function applyDirectDamage(shooter, target, rawDmg, shotLabel, bypassShield, bounces, supercharged) {
+  function applyDirectDamage(shooter, target, rawDmg, shotLabel, bypassShield, bounces, supercharged, deferMatchEnd = false) {
     let dmg = rawDmg;
     timeSinceLastDamage = 0;
 
@@ -6542,9 +5815,28 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
         recordTimeline(elimMsg);
       }
 
-      // Dramatic light-mode elimination burst + floor scorch mark + comic callout
+      // Dramatic light-mode elimination burst + floor scorch mark + tumbling debris + comic callout
       scorchMarks.push({ x: target.x, y: target.y, color: target.color, name: target.name });
       spawnParticles(target.x, target.y, target.color, 26, 210, 0.58);
+      if (!headlessMode) {
+        for (let k = 0; k < 8; k++) {
+          const ang = (k / 8) * Math.PI * 2 + randRange(-0.3, 0.3);
+          const spd = randRange(70, 175);
+          debris.push({
+            x: target.x,
+            y: target.y,
+            vx: Math.cos(ang) * spd,
+            vy: Math.sin(ang) * spd,
+            rot: randRange(0, Math.PI * 2),
+            vRot: randRange(-10, 10),
+            w: randRange(4, 7.5),
+            h: randRange(3, 5.5),
+            color: k % 2 === 0 ? target.color : (target.skin?.accent || '#fef08a'),
+            life: randRange(0.55, 0.95),
+            maxLife: 0.95
+          });
+        }
+      }
       spawnFloatingText(target.x, target.y - 8, randChoice(['POW!', 'BOOM!', 'ZAP!', 'KO!']), target.color);
       particles.push({
         type: 'ring',
@@ -6557,11 +5849,11 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
         maxLife: 0.45
       });
 
-      checkMatchEnd();
+      if (!deferMatchEnd) checkMatchEnd();
     }
   }
 
-  function applyBulletHit(bullet, target) {
+  function applyBulletHit(bullet, target, deferMatchEnd = false) {
     const shooter = bots[bullet.ownerId];
     const dmg = bullet.supercharged ? Math.round(BULLET_DAMAGE * 1.15) : BULLET_DAMAGE;
     if (shooter) shooter.shotsHit++;
@@ -6575,7 +5867,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       ? `${bullet.bounces}-bounce ${prefix}bank shot`
       : `${prefix}direct shot`;
 
-    applyDirectDamage(shooter, target, dmg, shotLabel, Boolean(bullet.piercing), bullet.bounces, Boolean(bullet.supercharged));
+    applyDirectDamage(shooter, target, dmg, shotLabel, Boolean(bullet.piercing), bullet.bounces, Boolean(bullet.supercharged), deferMatchEnd);
   }
 
   function resolveBotBotCollisions() {
@@ -6775,6 +6067,20 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       }
       if (sb.life <= 0) speechBubbles.splice(i, 1);
     }
+
+    for (let i = debris.length - 1; i >= 0; i--) {
+      const d = debris[i];
+      d.life -= dt;
+      if (d.life <= 0) {
+        debris.splice(i, 1);
+        continue;
+      }
+      d.x += d.vx * dt;
+      d.y += d.vy * dt;
+      d.vx *= 0.91;
+      d.vy *= 0.91;
+      d.rot += d.vRot * dt;
+    }
   }
 
   // ==================== POST-MATCH SELF-LEARNING & AUTO-TRAIN ====================
@@ -6793,7 +6099,10 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       btnAutoTrain.textContent = `Running ${done}/${autoTrainTotal} (Stop)`;
       btnAutoTrain.classList.add('train-active');
     } else {
-      btnAutoTrain.textContent = `Auto-Run Series (${leaderboardState.seriesTargetMatches})`;
+      const comp = leaderboardState.seriesCompletedMatches;
+      const tgt = leaderboardState.seriesTargetMatches;
+      const rem = comp < tgt ? (tgt - comp) : tgt;
+      btnAutoTrain.textContent = `Auto-Run Series (${rem})`;
       btnAutoTrain.classList.remove('train-active');
     }
   }
@@ -6843,7 +6152,9 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     const comp = leaderboardState.seriesCompletedMatches;
     const tgt = leaderboardState.seriesTargetMatches;
     if (comp >= tgt && comp > 0) {
-      seriesPill.textContent = `Series ${comp}/${tgt} ★`;
+      seriesPill.textContent = comp > tgt
+        ? `Series ${tgt}/${tgt} ★ (+${comp - tgt})`
+        : `Series ${tgt}/${tgt} ★`;
     } else {
       const cur = matchOver ? comp : Math.min(comp + 1, tgt);
       seriesPill.textContent = `Match ${Math.max(1, cur)} / ${tgt}`;
@@ -6852,13 +6163,22 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
 
   function recordMatchToLeaderboard(ranked, winner) {
     leaderboardState.seriesCompletedMatches += 1;
+    const nameCounts = {};
+    for (const b of ranked) {
+      const clean = String(b.name || `Robot ${b.id + 1}`).trim().toLowerCase();
+      nameCounts[clean] = (nameCounts[clean] || 0) + 1;
+    }
     for (let idx = 0; idx < ranked.length; idx++) {
       const b = ranked[idx];
-      const key = String(b.name || `Robot ${b.id + 1}`).trim().toLowerCase();
+      const baseName = String(b.name || `Robot ${b.id + 1}`).trim();
+      const cleanName = baseName.toLowerCase();
+      const isDup = nameCounts[cleanName] > 1;
+      const key = isDup ? `${cleanName}#s${b.slotId}` : cleanName;
+      const displayName = isDup ? `${baseName} (S${b.slotId + 1})` : baseName;
       if (!leaderboardState.entries[key]) {
         leaderboardState.entries[key] = {
           key,
-          name: b.name || `Robot ${b.id + 1}`,
+          name: displayName,
           color: b.color,
           skin: b.skin ? sanitizeSkin(b.skin, b.id) : null,
           mode: b.isPlayer ? b.presetShort : b.isCode ? (b.codeAuthor || 'CODE') : b.presetShort,
@@ -6881,7 +6201,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
         };
       }
       const rec = leaderboardState.entries[key];
-      rec.name = b.name || rec.name;
+      rec.name = displayName || rec.name;
       rec.color = b.color;
       rec.skin = b.skin ? sanitizeSkin(b.skin, b.id) : rec.skin;
       rec.mode = b.isPlayer ? b.presetShort : b.isCode ? (b.codeAuthor || 'CODE') : b.presetShort;
@@ -6917,6 +6237,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
 
     saveLeaderboardState();
     updateSeriesPillUI();
+    updateAutoTrainButtonUI();
   }
 
   function buildMatchReportForBot(bot, ranked) {
@@ -7020,11 +6341,22 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
   }
 
   // ==================== MATCH LIFECYCLE & VICTORY ====================
+  function computeRankedBots() {
+    return [...bots].sort((a, b) => {
+      if (a.alive !== b.alive) return a.alive ? -1 : 1;
+      if (a.eliminatedOrder !== b.eliminatedOrder) return b.eliminatedOrder - a.eliminatedOrder;
+      if (a.kills !== b.kills) return b.kills - a.kills;
+      return b.damageDealt - a.damageDealt;
+    });
+  }
+
   function checkMatchEnd() {
     const alive = bots.filter(b => b.alive);
     if (alive.length <= 1 && !matchOver) {
       matchOver = true;
-      showVictoryPodium(alive[0] || null);
+      if (!headlessMode) {
+        showVictoryPodium(alive[0] || null);
+      }
     }
   }
 
@@ -7156,6 +6488,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     matchOver = false;
     isPaused = false;
     shakeMag = 0;
+    resetSafeZone();
     bullets = [];
     powerups = [];
     traps = [];
@@ -7169,6 +6502,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     powerupSpawnTimer = 2.0; // First power-up drops quickly at 2s, then randomly every 5-10s!
     powerupUidCounter = 1;
     particles = [];
+    debris = [];
     scorchMarks = [];
     wallFlashes = [];
     wallDecals = [];
@@ -7461,17 +6795,40 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     }
 
     if (specialWallTiles.length > 0) {
-      const shimmer = 0.22 + 0.16 * Math.sin(matchTime * 4.2);
+      const shimmer = 0.28 + 0.22 * Math.sin(matchTime * 4.5);
       for (const s of specialWallTiles) {
         const def = SPECIAL_TILE_TYPES[s.tileType];
         if (!def) continue;
+        const sx = s.tx * TILE;
+        const sy = s.ty * TILE;
         ctx.save();
         ctx.strokeStyle = def.color;
         ctx.globalAlpha = shimmer;
-        ctx.lineWidth = 2;
-        ctx.strokeRect(s.tx * TILE - 1, s.ty * TILE - 1, TILE + 2, TILE + 2);
+        ctx.lineWidth = 2.2;
+        ctx.strokeRect(sx - 1.5, sy - 1.5, TILE + 3, TILE + 3);
+        ctx.globalAlpha = shimmer * 0.45;
+        ctx.fillStyle = def.color;
+        ctx.fillRect(sx + 2, sy + 2, 4, 2);
+        ctx.fillRect(sx + TILE - 6, sy + TILE - 4, 4, 2);
         ctx.restore();
       }
+    }
+
+    // Subtle animated energy pulse on Central Reinforced Pillars
+    if (pillarTiles.length > 0) {
+      const pPulse = 0.16 + 0.12 * Math.sin(matchTime * 3.4);
+      ctx.save();
+      ctx.strokeStyle = '#f59e0b';
+      ctx.globalAlpha = pPulse;
+      ctx.lineWidth = 1.6;
+      for (const p of pillarTiles) {
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(matchTime * 0.9);
+        ctx.strokeRect(-6.5, -6.5, 13, 13);
+        ctx.restore();
+      }
+      ctx.restore();
     }
 
     // 1b. Persistent wall-impact chip/scorch decals
@@ -7615,12 +6972,61 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       ctx.restore();
     }
 
-    // 8. Floating Speech Bubbles & Power-Up Drop Banner (drawn last on top)
+    // 8. Sudden Death Storm Zone + Floating Speech Bubbles & Power-Up Drop Banner
+    if (safeZone.active || safeZone.warning) {
+      drawSuddenDeathOverlay();
+    }
     for (const sb of speechBubbles) {
       drawSpeechBubble(sb);
     }
     drawPowerupBanner();
 
+    ctx.restore();
+  }
+
+  function drawSuddenDeathOverlay() {
+    ctx.save();
+    if (safeZone.active) {
+      ctx.fillStyle = 'rgba(225, 29, 72, 0.14)';
+      ctx.beginPath();
+      ctx.rect(0, 0, CANVAS_W, CANVAS_H);
+      ctx.arc(safeZone.cx, safeZone.cy, safeZone.radius, 0, Math.PI * 2, true);
+      ctx.fill('evenodd');
+    }
+
+    const pulse = 0.55 + 0.45 * Math.sin(matchTime * 6.5);
+    ctx.strokeStyle = safeZone.active ? '#e11d48' : '#f59e0b';
+    ctx.globalAlpha = safeZone.active ? 0.88 : (0.35 + pulse * 0.35);
+    ctx.lineWidth = safeZone.active ? 3.2 : 2.2;
+    ctx.setLineDash([10, 6]);
+    ctx.lineDashOffset = -matchTime * 28;
+    ctx.beginPath();
+    ctx.arc(safeZone.cx, safeZone.cy, safeZone.radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Compact top-left storm status badge
+    const badgeText = safeZone.active
+      ? `STORM ACTIVE · R=${Math.round(safeZone.radius)}px (${safeZone.dps} DPS)`
+      : `STORM IN ${Math.ceil(safeZone.startsIn)}s`;
+    ctx.globalAlpha = 0.94;
+    ctx.font = '800 10.5px "JetBrains Mono", Consolas, monospace';
+    const tw = ctx.measureText(badgeText).width;
+    const bx = 14;
+    const by = 12;
+    ctx.fillStyle = '#1e293b';
+    roundRect(ctx, bx + 2, by + 2, tw + 20, 22, 6);
+    ctx.fill();
+    ctx.fillStyle = safeZone.active ? '#ffe4e6' : '#fef3c7';
+    ctx.strokeStyle = safeZone.active ? '#e11d48' : '#d97706';
+    ctx.lineWidth = 1.8;
+    roundRect(ctx, bx, by, tw + 20, 22, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = safeZone.active ? '#be123c' : '#92400e';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(badgeText, bx + 10, by + 11.5);
     ctx.restore();
   }
 
@@ -7993,15 +7399,20 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
 
     ctx.save();
 
-    // Stepped pixel-square trail puffs behind flying cartoon projectile
+    // Tapered glowing comet ribbon + stepped pixel puffs behind flying projectile
     if (b.trail.length >= 2) {
       for (let i = 0; i < b.trail.length - 1; i++) {
-        const pt = b.trail[i];
+        const pt1 = b.trail[i];
+        const pt2 = b.trail[i + 1];
         const tFrac = (i + 1) / b.trail.length;
-        const pSize = Math.max(2, (2.2 + 3.4 * tFrac) * (0.55 + 0.45 * remainingRatio));
-        ctx.fillStyle = b.color;
-        ctx.globalAlpha = alpha * tFrac * 0.42;
-        ctx.fillRect(pt.x - pSize * 0.5, pt.y - pSize * 0.5, pSize, pSize);
+        ctx.strokeStyle = b.color;
+        ctx.globalAlpha = alpha * tFrac * 0.45;
+        ctx.lineWidth = Math.max(1.5, (BULLET_RADIUS * 1.65) * tFrac * (0.6 + 0.4 * remainingRatio));
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(pt1.x, pt1.y);
+        ctx.lineTo(pt2.x, pt2.y);
+        ctx.stroke();
       }
     }
 
@@ -8027,8 +7438,8 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       ctx.setLineDash([]);
     }
 
-    // Chunky ink-outlined cartoon bullet body + crisp pixel highlight
-    const br = BULLET_RADIUS * (0.8 + 0.25 * remainingRatio);
+    // Chunky ink-outlined cartoon bullet body + crisp bright inner core
+    const br = BULLET_RADIUS * (0.82 + 0.25 * remainingRatio);
     ctx.fillStyle = b.color;
     ctx.strokeStyle = '#1e293b';
     ctx.lineWidth = 2.0;
@@ -8038,8 +7449,9 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     ctx.stroke();
 
     ctx.fillStyle = '#ffffff';
-    const hl = b.bounces > 0 ? 2.4 : 2.0;
-    ctx.fillRect(b.x - br * 0.45, b.y - br * 0.45, hl, hl);
+    ctx.beginPath();
+    ctx.arc(b.x - br * 0.25, b.y - br * 0.25, b.bounces > 0 ? 1.6 : 1.3, 0, Math.PI * 2);
+    ctx.fill();
 
     ctx.restore();
   }
@@ -8655,14 +8067,20 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     drawSkinBody(c, skin.body, hullFill, skin.primary, skin.accent);
     drawSkinCannon(c, skin.cannon, recoil, skin.primary, skin.accent, weaponColor);
 
-    // Ink-outlined cartoon turret dome
+    // Ink-outlined cartoon turret dome + cel-shaded specular highlight
+    const domeR = isPlayer ? 7.6 : 7.0;
     c.fillStyle = hitFlash > 0.35 ? '#fca5a5' : skin.primary;
     c.strokeStyle = '#1e293b';
     c.lineWidth = 2.0;
     c.beginPath();
-    c.arc(0, 0, isPlayer ? 7.6 : 7.0, 0, Math.PI * 2);
+    c.arc(0, 0, domeR, 0, Math.PI * 2);
     c.fill();
     c.stroke();
+
+    c.fillStyle = 'rgba(255, 255, 255, 0.35)';
+    c.beginPath();
+    c.arc(-domeR * 0.28, -domeR * 0.28, domeR * 0.42, 0, Math.PI * 2);
+    c.fill();
 
     drawSkinEmblem(c, skin.emblem, time, skin.accent);
     c.restore();
@@ -8752,6 +8170,17 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.arc(0, 0, BOT_RADIUS + 3, matchTime * 6, matchTime * 6 + Math.PI * 1.5);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (safeZone.active && hypot(bot.x - safeZone.cx, bot.y - safeZone.cy) > safeZone.radius) {
+      ctx.save();
+      ctx.strokeStyle = '#e11d48';
+      ctx.globalAlpha = 0.55 + 0.4 * Math.sin(matchTime * 12);
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, BOT_RADIUS + 8, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
@@ -8867,6 +8296,20 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
         ctx.lineWidth = p.dashed ? 1.4 : 2;
         ctx.stroke();
       }
+      ctx.restore();
+    }
+
+    for (const d of debris) {
+      const alpha = clamp(d.life / d.maxLife, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(d.x, d.y);
+      ctx.rotate(d.rot);
+      ctx.fillStyle = d.color;
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1.4;
+      ctx.fillRect(-d.w * 0.5, -d.h * 0.5, d.w, d.h);
+      ctx.strokeRect(-d.w * 0.5, -d.h * 0.5, d.w, d.h);
       ctx.restore();
     }
   }
@@ -8997,6 +8440,73 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     }
   }
 
+  function updateSuddenDeath(dt) {
+    if (!arenaRules.suddenDeathStart || arenaRules.suddenDeathStart <= 0) {
+      safeZone.active = false;
+      safeZone.warning = false;
+      safeZone.startsIn = 0;
+      return;
+    }
+
+    safeZone.dps = arenaRules.suddenDeathDps || 8;
+    safeZone.startsIn = Math.max(0, arenaRules.suddenDeathStart - matchTime);
+
+    if (safeZone.startsIn > 0) {
+      safeZone.warning = safeZone.startsIn <= 5;
+      if (safeZone.warning && !safeZone.warnedBanner) {
+        safeZone.warnedBanner = true;
+        if (!headlessMode) {
+          powerupBanner = {
+            text: `SUDDEN DEATH STORM IN ${Math.ceil(safeZone.startsIn)}s!`,
+            color: '#d97706',
+            life: 2.6,
+            maxLife: 2.6
+          };
+          pushFeed(`Warning: Sudden Death Storm closes in ${Math.ceil(safeZone.startsIn)}s!`, '#d97706');
+        }
+      }
+      return;
+    }
+
+    safeZone.warning = false;
+    safeZone.active = true;
+    if (!safeZone.activeBanner) {
+      safeZone.activeBanner = true;
+      if (!headlessMode) {
+        powerupBanner = {
+          text: 'SUDDEN DEATH! STAY INSIDE THE RING!',
+          color: '#e11d48',
+          life: 2.8,
+          maxLife: 2.8
+        };
+        pushFeed('Sudden Death Storm activated — stay inside the shrinking safe ring!', '#e11d48');
+      }
+    }
+
+    const elapsedStorm = matchTime - arenaRules.suddenDeathStart;
+    const shrinkFrac = clamp(elapsedStorm / 35, 0, 1);
+    safeZone.radius = safeZone.maxRadius - (safeZone.maxRadius - safeZone.minRadius) * shrinkFrac;
+
+    for (const bot of bots) {
+      if (!bot.alive) continue;
+      const distFromCenter = hypot(bot.x - safeZone.cx, bot.y - safeZone.cy);
+      if (distFromCenter > safeZone.radius) {
+        const prevAcc = safeZone.damageAccum.get(bot.id) || 0;
+        const nextAcc = prevAcc + dt;
+        if (nextAcc >= 0.5) {
+          safeZone.damageAccum.set(bot.id, nextAcc - 0.5);
+          const tickDmg = Math.max(1, Math.round(safeZone.dps * 0.5));
+          applyDirectDamage(null, bot, tickDmg, 'Sudden Death Storm', true, 0, false, true);
+        } else {
+          safeZone.damageAccum.set(bot.id, nextAcc);
+        }
+      } else {
+        safeZone.damageAccum.set(bot.id, 0);
+      }
+    }
+    checkMatchEnd();
+  }
+
   function stepSimulation(dt) {
     if (matchOver) {
       // Keep lingering explosion particles animating gently after match ends
@@ -9012,7 +8522,8 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     }
     resolveBotBotCollisions();
     updatePowerupsAndTraps(dt);
-    updateBullets(dt);
+    if (!matchOver) updateBullets(dt);
+    if (!matchOver) updateSuddenDeath(dt);
     sampleMatchTelemetry(dt);
     updateEffects(dt);
   }
@@ -9457,6 +8968,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     { key: 'damageDealt', label: 'Dmg Dealt' },
     { key: 'accuracy', label: 'Accuracy' },
     { key: 'bankHits', label: 'Banks' },
+    { key: 'pillarHits', label: 'Pillar' },
     { key: 'powerupsCollected', label: 'Drops' },
     { key: 'hpRegened', label: 'Regen' },
     { key: 'closeDodges', label: 'Dodges' },
@@ -9475,7 +8987,13 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     const comp = leaderboardState.seriesCompletedMatches;
     const tgt = leaderboardState.seriesTargetMatches;
     if (lbProgressBadge) {
-      lbProgressBadge.textContent = `${comp} / ${tgt} Matches${comp >= tgt && comp > 0 ? ' · Complete ★' : ''}`;
+      if (comp >= tgt && comp > 0) {
+        lbProgressBadge.textContent = comp > tgt
+          ? `${tgt} / ${tgt} Matches · Complete ★ (+${comp - tgt} extra)`
+          : `${tgt} / ${tgt} Matches · Complete ★`;
+      } else {
+        lbProgressBadge.textContent = `${comp} / ${tgt} Matches`;
+      }
     }
 
     const entries = Object.values(leaderboardState.entries || {});
@@ -9535,14 +9053,16 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
         lbTbody.innerHTML = entries.map((e, i) => {
           const gp = Math.max(0, e.games || 0);
           const winPct = gp > 0 ? Math.round((e.wins / gp) * 100) : 0;
-          const kdStr = e.deaths === 0
-            ? (e.kills > 0 ? `${e.kills.toFixed(2)}★` : '0.00')
-            : (e.kills / e.deaths).toFixed(2);
+          const kills = Number(e.kills) || 0;
+          const deaths = Number(e.deaths) || 0;
+          const kdStr = deaths === 0
+            ? (kills > 0 ? `${kills.toFixed(2)}★` : '0.00')
+            : (kills / deaths).toFixed(2);
           const accPct = e.shotsFired > 0 ? Math.round((e.shotsHit / e.shotsFired) * 100) : 0;
           const avgSurv = gp > 0 ? (e.totalSurvivalTime / gp) : 0;
           const rankLabel = i === 0 ? '★ #1' : `#${i + 1}`;
           return `
-            <tr>
+            <tr class="${i === 0 ? 'lb-row-top' : ''}">
               <td><span class="lb-rank-badge">${rankLabel}</span></td>
               <td>
                 <div class="podium-bot-cell">
@@ -9575,10 +9095,10 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     if (lbMatchHistory) {
       const hist = leaderboardState.history || [];
       if (hist.length === 0) {
-        lbMatchHistory.innerHTML = `<li><span>No matches recorded yet</span><span>—</span></li>`;
+        lbMatchHistory.innerHTML = `<li class="lb-history-item"><span>No matches recorded yet</span><span>—</span></li>`;
       } else {
         lbMatchHistory.innerHTML = hist.map(h => `
-          <li>
+          <li class="lb-history-item">
             <span>
               <strong>#${h.matchNum}</strong> · ${escapeHtml(h.theme)} · Winner:
               <strong style="color:${h.winnerColor || '#1e293b'};">${escapeHtml(h.winnerName)}</strong>
@@ -9606,6 +9126,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     leaderboardState.history = [];
     saveLeaderboardState();
     updateSeriesPillUI();
+    updateAutoTrainButtonUI();
     renderLeaderboardModal();
   }
 
@@ -9638,7 +9159,7 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     `;
 
     if (rec.meta.logs.length === 0) {
-      brainLogList.innerHTML = `<li class="brain-log-item">No matches learned yet. Run a match or click <strong>Auto-Train ×5</strong> to watch this robot's <code>state.brain</code> &amp; <code>onMatchEnd()</code> evolve across generations!</li>`;
+      brainLogList.innerHTML = `<li class="brain-log-item">No matches learned yet. Run a match, click <strong>Turbo Sim</strong>, or run <strong>Auto-Run Series</strong> to watch this robot's <code>state.brain</code> &amp; <code>onMatchEnd()</code> evolve across generations!</li>`;
     } else {
       brainLogList.innerHTML = rec.meta.logs.map(item => `
         <li class="brain-log-item ${item.won ? 'win' : ''}">
@@ -9708,12 +9229,35 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     btnToggleRules.textContent = open ? 'Hide Rules' : 'Customize Rules';
   });
 
-  [ruleAiAmmo, rulePlayerAmmo, ruleReload, ruleHp, rulePlayerHp, ruleDamage, ruleBspeed, ruleRange, ruleBounces, ruleFog, ruleSeed].forEach(el => {
+  [ruleAiAmmo, rulePlayerAmmo, ruleReload, ruleHp, rulePlayerHp, ruleDamage, ruleBspeed, ruleRange, ruleBounces, ruleFog, ruleAimbot, ruleSuddenDeath, ruleSeed].forEach(el => {
+    if (!el) return;
     el.addEventListener('change', () => {
       syncRulesFromInputs();
       renderSetupCards();
     });
   });
+
+  if (btnArcadePreset) {
+    btnArcadePreset.addEventListener('click', () => {
+      arenaRules.playerHp = 300;
+      arenaRules.playerAmmo = 20;
+      arenaRules.playerAimbot = true;
+      populateRulesInputs();
+      syncRulesFromInputs();
+      renderSetupCards();
+    });
+  }
+
+  if (btnFairPreset) {
+    btnFairPreset.addEventListener('click', () => {
+      arenaRules.playerHp = arenaRules.maxHp;
+      arenaRules.playerAmmo = arenaRules.aiAmmo;
+      arenaRules.playerAimbot = false;
+      populateRulesInputs();
+      syncRulesFromInputs();
+      renderSetupCards();
+    });
+  }
 
   btnResetRules.addEventListener('click', () => {
     arenaRules = { ...DEFAULT_RULES };
@@ -9745,25 +9289,29 @@ Constraints: No external imports, no DOM/window/fetch access, handle empty array
     });
   });
 
-  // Quick Code Arena Setup Button (loads AI-model named coded bots including Self-Learning RL EvoBots!)
+  // Quick Code Arena Setup Button (loads 4 distinct holonomic AI fighters including Self-Learning EvoBot!)
   btnQuickCode.addEventListener('click', () => {
     SoundEngine.unlock();
     activeBotCount = Math.max(activeBotCount, 4);
-    const defaultModels = ['Gemini', 'Claude', 'ChatGPT', 'DeepSeek'];
     const rlSample = SAMPLE_CODE_BOTS.find(s => s.id === 'rl_evobot') || SAMPLE_CODE_BOTS[0];
-    const order = [rlSample, SAMPLE_CODE_BOTS[1] || rlSample, SAMPLE_CODE_BOTS[2] || rlSample, rlSample];
+    const prismSample = SAMPLE_CODE_BOTS.find(s => s.id === 'sample-ricochet') || rlSample;
+    const apexSample = SAMPLE_CODE_BOTS.find(s => s.id === 'sample-hunter') || rlSample;
+    const ghostSample = SAMPLE_CODE_BOTS.find(s => s.id === 'sample-evader') || rlSample;
+    const lineup = [
+      { sample: rlSample, name: 'EvoBot', author: 'Self-Learning RL' },
+      { sample: prismSample, name: 'Prism-JS', author: 'Ricochet Math' },
+      { sample: apexSample, name: 'Apex-JS', author: 'Holonomic Hunter' },
+      { sample: ghostSample, name: 'Ghost-JS', author: 'Counter-Sniper' }
+    ];
     for (let i = 0; i < activeBotCount; i++) {
-      const sample = order[i % order.length];
-      const modelName = defaultModels[i % defaultModels.length];
+      const entry = lineup[i % lineup.length];
       const cfg = botConfigs[i];
       cfg.role = 'code';
-      cfg.name = modelName;
-      cfg.codeAuthor = sample.id === 'rl_evobot' ? `${modelName} (Self-Learning RL)` : `${modelName} (Sample)`;
-      cfg.codeSource = sample.source
-        .replace(/name:\s*"[^"]*"/, `name: "${modelName}"`)
-        .replace(/author:\s*"[^"]*"/, `author: "${cfg.codeAuthor}"`);
-      const mAlg = sample.source.match(/algorithm:\s*"((?:[^"\\]|\\.)*)"/);
-      const mTh = sample.source.match(/thoughts:\s*"((?:[^"\\]|\\.)*)"/);
+      cfg.name = entry.name;
+      cfg.codeAuthor = entry.author;
+      cfg.codeSource = entry.sample.source;
+      const mAlg = entry.sample.source.match(/algorithm:\s*"((?:[^"\\]|\\.)*)"/);
+      const mTh = entry.sample.source.match(/thoughts:\s*"((?:[^"\\]|\\.)*)"/);
       if (mAlg) cfg.codeAlgorithm = mAlg[1].replace(/\\n/g, '\n');
       if (mTh) cfg.codeThoughts = mTh[1].replace(/\\n/g, '\n');
       cfg.codeValid = true;
@@ -10058,6 +9606,44 @@ Based on this exact match telemetry and diagnosis:
     renderSetupCards();
     pushFeed(`${cfg.name}'s self-learning brain was reset to Gen #1.`, '#64748b');
   });
+  if (btnExportBrain) {
+    btnExportBrain.addEventListener('click', () => {
+      const slot = BOT_SLOTS[editingCodeSlotIdx];
+      const cfg = botConfigs[editingCodeSlotIdx];
+      if (!slot || !cfg) return;
+      const json = Sandbox.exportBrainJson(slot.id, cfg.name);
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${(cfg.name || 'robot').replace(/[^a-z0-9_-]/gi, '_').toLowerCase()}.brain.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+  }
+  if (inputImportBrain) {
+    inputImportBrain.addEventListener('change', () => {
+      const file = inputImportBrain.files && inputImportBrain.files[0];
+      if (!file) return;
+      const slot = BOT_SLOTS[editingCodeSlotIdx];
+      const cfg = botConfigs[editingCodeSlotIdx];
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = Sandbox.importBrainJson(slot.id, cfg.name, String(reader.result || ''));
+        if (!res.ok) {
+          codeValidationStatus.textContent = `Brain import error: ${res.error}`;
+          codeValidationStatus.className = 'modal-status err';
+        } else {
+          refreshBrainViews(editingCodeSlotIdx);
+          renderSetupCards();
+          codeValidationStatus.textContent = `Imported brain (Gen #${res.record.meta.matches + 1}) ✓`;
+          codeValidationStatus.className = 'modal-status ok';
+        }
+      };
+      reader.readAsText(file);
+      inputImportBrain.value = '';
+    });
+  }
   btnCloseCode.addEventListener('click', closeCodeModal);
   btnCancelCode.addEventListener('click', closeCodeModal);
   codeModal.addEventListener('click', e => {
@@ -10129,7 +9715,9 @@ Based on this exact match telemetry and diagnosis:
     codeModalAuthor.textContent = cfg.codeAuthor || 'Custom AI';
     refreshMindViews(cfg);
 
-    codeValidationStatus.textContent = `Validated ✓ (${res.elapsedMs.toFixed(2)}ms test tick) — Saved!`;
+    codeValidationStatus.textContent = res.syncFallback
+      ? `Validated ✓ (${res.elapsedMs.toFixed(2)}ms · file:// sync fallback — use HTTP server for isolated Worker timeout)`
+      : `Validated ✓ (${res.elapsedMs.toFixed(2)}ms test tick) — Saved!`;
     codeValidationStatus.className = 'modal-status ok';
     renderSetupCards();
   });
@@ -10275,21 +9863,49 @@ Based on this exact match telemetry and diagnosis:
   });
 
   // Keyboard controls (P1: WASD + Space/F, P2: Arrows + Enter/Slash/RShift, P pause, L LiDAR, Esc closes modals)
+  function isAnyModalOpen() {
+    const g = document.getElementById('guide-modal');
+    const sh = document.getElementById('share-modal');
+    const tb = document.getElementById('turbo-modal');
+    return (
+      (skinModal && !skinModal.classList.contains('hidden')) ||
+      (leaderboardModal && !leaderboardModal.classList.contains('hidden')) ||
+      !promptModal.classList.contains('hidden') ||
+      !codeModal.classList.contains('hidden') ||
+      !analysisModal.classList.contains('hidden') ||
+      (g && !g.classList.contains('hidden')) ||
+      (sh && !sh.classList.contains('hidden')) ||
+      (tb && !tb.classList.contains('hidden'))
+    );
+  }
+
   window.addEventListener('keydown', e => {
     if (e.code === 'Escape') {
+      const g = document.getElementById('guide-modal');
+      const sh = document.getElementById('share-modal');
+      const tb = document.getElementById('turbo-modal');
+      if (g && !g.classList.contains('hidden')) {
+        if (window.MazeBots?.Guide?.closeGuide) window.MazeBots.Guide.closeGuide();
+        else g.classList.add('hidden');
+        return;
+      }
+      if (sh && !sh.classList.contains('hidden')) {
+        if (window.MazeBots?.Share?.closeShareModal) window.MazeBots.Share.closeShareModal();
+        else sh.classList.add('hidden');
+        return;
+      }
+      if (tb && !tb.classList.contains('hidden')) {
+        if (window.MazeBots?.Headless?.closeTurboModal) window.MazeBots.Headless.closeTurboModal();
+        else tb.classList.add('hidden');
+        return;
+      }
       if (skinModal && !skinModal.classList.contains('hidden')) { closeSkinModal(); return; }
       if (leaderboardModal && !leaderboardModal.classList.contains('hidden')) { closeLeaderboardModal(); return; }
       if (!promptModal.classList.contains('hidden')) { closePromptModal(); return; }
       if (!codeModal.classList.contains('hidden')) { closeCodeModal(); return; }
       if (!analysisModal.classList.contains('hidden')) { closeAnalysisModal(); return; }
     }
-    if (
-      (skinModal && !skinModal.classList.contains('hidden')) ||
-      (leaderboardModal && !leaderboardModal.classList.contains('hidden')) ||
-      !promptModal.classList.contains('hidden') ||
-      !codeModal.classList.contains('hidden') ||
-      !analysisModal.classList.contains('hidden')
-    ) return;
+    if (isAnyModalOpen()) return;
     if (screenMode !== 'arena') return;
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
     SoundEngine.unlock();
@@ -10356,6 +9972,287 @@ Based on this exact match telemetry and diagnosis:
     leaderboard: () => leaderboardState,
     skins: () => botConfigs.map(c => c.skin),
     getAIPrompt: generateAIPrompt
+  };
+
+  async function runHeadlessMatch() {
+    headlessMode = true;
+    SoundEngine.setHeadless(true);
+    try {
+      syncRulesFromInputs();
+      generateMaze();
+      matchTime = 0;
+      timeSinceLastDamage = 0;
+      eliminationCounter = 0;
+      matchOver = false;
+      isPaused = false;
+      shakeMag = 0;
+      resetSafeZone();
+      bullets = [];
+      powerups = [];
+      traps = [];
+      laserBeams = [];
+      speedTrails = [];
+      treadMarks = [];
+      muzzleFlashes = [];
+      killSlowMoTimer = 0;
+      floatingTexts = [];
+      powerupBanner = null;
+      powerupSpawnTimer = 2.0;
+      powerupUidCounter = 1;
+      particles = [];
+      debris = [];
+      scorchMarks = [];
+      wallFlashes = [];
+      wallDecals = [];
+      bankShotFlashes = [];
+      speechBubbles = [];
+      feedLog = [];
+      matchTimeline = [];
+      bulletUidCounter = 1;
+      lastRankedBots = [];
+      matchStats = { totalShots: 0, totalBounces: 0 };
+
+      createBots();
+
+      const codeBots = bots.filter(b => b.isCode && b.codeRunner && b.codeRunner.worker);
+      if (codeBots.length > 0) {
+        const startWait = performance.now();
+        while (performance.now() - startWait < 800) {
+          if (codeBots.every(b => b.codeRunner.ready || b.codeRunner.error)) break;
+          await new Promise(r => setTimeout(r, 8));
+        }
+      }
+
+      const dt = 1 / 60;
+      const maxSteps = Math.round(180 / dt);
+      for (let step = 0; step < maxSteps && !matchOver && headlessMode; step++) {
+        if (step % 2 === 0) {
+          const tickTasks = [];
+          for (const bot of bots) {
+            if (!bot.alive || !bot.isCode || !bot.codeRunner || bot.codeRunner.error) continue;
+            const runner = bot.codeRunner;
+            if (runner.worker && runner.ready) {
+              const snapshot = buildCodeBotSnapshot(bot);
+              runner.reqId++;
+              const reqId = runner.reqId;
+              tickTasks.push(new Promise(resolve => {
+                let done = false;
+                const prevOnMsg = runner.worker.onmessage;
+                const onTickMsg = ev => {
+                  if (prevOnMsg) prevOnMsg(ev);
+                  const d = ev.data;
+                  if (!done && (d.type === 'error' || (d.type === 'action' && (d.reqId === undefined || d.reqId === reqId)))) {
+                    done = true;
+                    clearTimeout(timer);
+                    if (runner.worker && runner.worker.onmessage === onTickMsg) {
+                      runner.worker.onmessage = prevOnMsg;
+                    }
+                    resolve();
+                  }
+                };
+                const timer = setTimeout(() => {
+                  if (!done) {
+                    done = true;
+                    if (runner.worker && runner.worker.onmessage === onTickMsg) {
+                      runner.worker.onmessage = prevOnMsg;
+                    }
+                    resolve();
+                  }
+                }, 250);
+                runner.worker.onmessage = onTickMsg;
+                try {
+                  runner.pending = true;
+                  runner.pendingSince = performance.now();
+                  runner.worker.postMessage({ type: 'tick', reqId, state: snapshot });
+                } catch (_) {
+                  done = true;
+                  clearTimeout(timer);
+                  if (runner.worker && runner.worker.onmessage === onTickMsg) {
+                    runner.worker.onmessage = prevOnMsg;
+                  }
+                  resolve();
+                }
+              }));
+            } else if (runner.syncThink) {
+              stepCodeBotSyncRunner(bot, runner);
+            }
+          }
+          if (tickTasks.length > 0) {
+            await Promise.all(tickTasks);
+          }
+          if (!headlessMode) break;
+        }
+        stepSimulation(dt);
+        if (step % 240 === 0) {
+          await new Promise(r => setTimeout(r, 0));
+        }
+      }
+
+      if (!headlessMode) {
+        return {
+          aborted: true,
+          winner: null,
+          ranked: [],
+          duration: formatTime(matchTime),
+          learningNotes: []
+        };
+      }
+
+      const ranked = computeRankedBots();
+      lastRankedBots = ranked;
+      const alive = bots.filter(b => b.alive);
+      const winner = alive.length === 1 ? alive[0] : ranked[0] || null;
+      recordMatchToLeaderboard(ranked, alive.length === 1 ? alive[0] : null);
+
+      const prevFeedCount = feedLog.length;
+      await runPostMatchSelfLearning(ranked);
+      const learningNotes = feedLog
+        .slice(0, Math.max(0, feedLog.length - prevFeedCount))
+        .map(f => f.text);
+
+      return {
+        winner: winner ? { name: winner.name, color: winner.color, kills: winner.kills, isCode: winner.isCode } : null,
+        ranked: ranked.map((b, i) => ({
+          rank: i + 1,
+          name: b.name,
+          color: b.color,
+          kills: b.kills,
+          damageDealt: Math.round(b.damageDealt),
+          alive: b.alive
+        })),
+        duration: formatTime(matchTime),
+        learningNotes
+      };
+    } finally {
+      terminateAllCodeWorkers();
+      headlessMode = false;
+      SoundEngine.setHeadless(false);
+    }
+  }
+
+  window.MazeBots = window.MazeBots || {};
+  window.MazeBots.Engine = {
+    getConfigs: () => botConfigs,
+    getActiveBotCount: () => activeBotCount,
+    setActiveBotCount: setBotCount,
+    getRules: () => ({ ...arenaRules }),
+    applyRules: partial => {
+      if (partial && typeof partial === 'object') {
+        Object.assign(arenaRules, partial);
+      }
+      populateRulesInputs();
+      syncRulesFromInputs();
+      renderSetupCards();
+    },
+    getSlotConfig: idx => botConfigs[idx] || null,
+    getEditingCodeSlotIdx: () => editingCodeSlotIdx,
+    getCodeModalDraft: () => (botCodeTextarea ? botCodeTextarea.value : ''),
+    refreshSetupUI: () => {
+      populateRulesInputs();
+      syncRulesFromInputs();
+      renderSetupCards();
+    },
+    applySharedSetup: async (payload, autoStart = false) => {
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.rules && typeof payload.rules === 'object') {
+        Object.assign(arenaRules, payload.rules);
+        populateRulesInputs();
+        syncRulesFromInputs();
+        populateRulesInputs();
+      }
+      if (Array.isArray(payload.slots) && payload.slots.length > 0) {
+        if (payload.slots.length === 1) {
+          const targetIdx = botConfigs.findIndex(c => c.role === 'code') >= 0
+            ? botConfigs.findIndex(c => c.role === 'code')
+            : 0;
+          const s = payload.slots[0];
+          const cfg = botConfigs[targetIdx];
+          cfg.role = s.role || 'code';
+          if (s.name) cfg.name = String(s.name).slice(0, 18);
+          if (s.skin) cfg.skin = sanitizeSkin(s.skin, targetIdx);
+          if (s.codeSource) {
+            cfg.codeSource = s.codeSource;
+            const res = await validateBotCode(s.codeSource);
+            cfg.codeValid = res.ok;
+            cfg.codeError = res.ok ? '' : res.error;
+            if (res.meta) {
+              if (res.meta.name) cfg.name = res.meta.name;
+              if (res.meta.author) cfg.codeAuthor = res.meta.author;
+              cfg.codeAlgorithm = res.meta.algorithm || '';
+              cfg.codeThoughts = res.meta.thoughts || '';
+            }
+          }
+        } else {
+          activeBotCount = clamp(payload.slots.length, 2, 4);
+          for (let i = activeBotCount; i < BOT_SLOTS.length; i++) {
+            if (botConfigs[i] && botConfigs[i].role !== 'ai') botConfigs[i].role = 'ai';
+          }
+          for (let i = 0; i < activeBotCount; i++) {
+            const s = payload.slots[i];
+            const cfg = botConfigs[i];
+            if (!s || !cfg) continue;
+            cfg.role = s.role || 'ai';
+            if (s.name) cfg.name = String(s.name).slice(0, 18);
+            if (s.presetId && AI_PRESETS[s.presetId]) cfg.presetId = s.presetId;
+            if (Number.isFinite(s.aggression)) cfg.aggression = clamp(s.aggression, 0, 100);
+            if (Number.isFinite(s.caution)) cfg.caution = clamp(s.caution, 0, 100);
+            if (Number.isFinite(s.ricochet)) cfg.ricochet = clamp(s.ricochet, 0, 100);
+            if (s.skin) cfg.skin = sanitizeSkin(s.skin, i);
+            if (s.codeSource) {
+              cfg.codeSource = s.codeSource;
+              const res = await validateBotCode(s.codeSource);
+              cfg.codeValid = res.ok;
+              cfg.codeError = res.ok ? '' : res.error;
+              if (res.meta) {
+                if (res.meta.name) cfg.name = res.meta.name;
+                if (res.meta.author) cfg.codeAuthor = res.meta.author;
+                cfg.codeAlgorithm = res.meta.algorithm || '';
+                cfg.codeThoughts = res.meta.thoughts || '';
+              }
+            }
+          }
+        }
+        persistAllSkins();
+      }
+      renderSetupCards();
+      if (autoStart) {
+        startMatch(true);
+      } else if (screenMode !== 'setup') {
+        returnToSetup();
+      }
+    },
+    startMatch,
+    returnToSetup,
+    openLeaderboardModal,
+    renderLeaderboardModal,
+    getLeaderboardState: () => leaderboardState,
+    loadQuickCodeDemo: () => {
+      if (btnQuickCode) btnQuickCode.click();
+    },
+    getTouchContext: () => {
+      const hasHuman = bots.some(b => b.isPlayer && b.alive);
+      const humanBot = bots.find(b => b.role === 'p1' && b.alive) || bots.find(b => b.isPlayer && b.alive) || null;
+      return {
+        inArena: screenMode === 'arena' && !matchOver,
+        hasHuman,
+        humanBot: humanBot ? {
+          id: humanBot.id,
+          name: humanBot.name,
+          aimbotReady: Boolean(humanBot.aimbotReady),
+          regenCooldown: humanBot.regenCooldown,
+          ammo: humanBot.ammo,
+          hp: humanBot.hp,
+          maxHp: humanBot.maxHp
+        } : null
+      };
+    },
+    runHeadlessMatch,
+    stopAllAudioAndWorkers: () => {
+      headlessMode = false;
+      SoundEngine.setHeadless(false);
+      SoundEngine.stopBgm();
+      terminateAllCodeWorkers();
+    }
   };
 
   // ==================== INITIALIZE ====================
